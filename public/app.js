@@ -1,0 +1,2364 @@
+/* Team Inbox: shared WhatsApp inbox for any team (no build step, plain ES modules). */
+
+// ---------- tiny DOM helpers ----------
+const $ = (sel, root = document) => root.querySelector(sel);
+
+/** h('div', {class: 'x', onclick}, ...children). Text is always inserted as text, never HTML. */
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const c of children.flat(Infinity)) {
+    if (c == null || c === false) continue;
+    el.append(c instanceof Node ? c : String(c));
+  }
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (['value', 'checked', 'disabled', 'selected', 'textContent'].includes(k)) el[k] = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  return el;
+}
+
+const debounce = (fn, ms) => {
+  let t;
+  return (...a) => {
+    clearTimeout(t);
+    t = setTimeout(() => fn(...a), ms);
+  };
+};
+const throttle = (fn, ms) => {
+  let last = 0;
+  return (...a) => {
+    if (Date.now() - last > ms) {
+      last = Date.now();
+      fn(...a);
+    }
+  };
+};
+
+// ---------- state ----------
+const state = {
+  token: localStorage.getItem('hi_token'),
+  user: null,
+  users: [],
+  settings: {},
+  templates: [],
+  canned: [],
+  whatsapp: { mock: false },
+  workspace: null,
+  config: { signupEnabled: true },
+  contacts: [],
+  counts: {},
+  filter: 'open',
+  stage: '',
+  q: '',
+  current: null,
+  detail: null,
+  presence: { online: [], viewing: {} },
+  view: 'inbox',
+  settingsTab: null,
+};
+let socket = null;
+let composerMode = 'reply';
+let sidePending = false;
+const typingTimers = new Map();
+
+/** Permission checks mirror the server's role table (auth.js ROLES); the server enforces them. */
+const can = (perm) => !!state.user?.permissions?.includes(perm);
+const MANAGE_PERMS = ['reports', 'automations', 'settings', 'team', 'billing'];
+const roleLabel = (key) => (state.config.roles || []).find((r) => r.key === key)?.label || key;
+const hasAccess = () => state.workspace?.access?.ok !== false;
+const activeUsers = () => state.users.filter((u) => u.active);
+
+// ---------- API ----------
+async function api(method, path, body) {
+  const res = await fetch('/api' + path, {
+    method,
+    headers: {
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(state.token ? { Authorization: 'Bearer ' + state.token } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 401 && !path.startsWith('/auth/')) {
+    logout();
+    throw new Error('Your session expired. Please sign in again.');
+  }
+  if (res.status === 402 && state.workspace) {
+    // Trial ended or workspace suspended while the app was open: show the lock screen.
+    refreshAccess();
+  }
+  const isJson = (res.headers.get('content-type') || '').includes('json');
+  const data = isJson ? await res.json() : await res.blob();
+  if (!res.ok) throw new Error((isJson && data.error) || res.statusText);
+  return data;
+}
+
+// ---------- formatting ----------
+const sameDay = (a, b) => a.toDateString() === b.toDateString();
+const fmtTime = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const fmtDateTime = (t) => new Date(t).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+function fmtDay(t) {
+  const d = new Date(t);
+  const today = new Date();
+  const yest = new Date(Date.now() - 86400000);
+  if (sameDay(d, today)) return 'Today';
+  if (sameDay(d, yest)) return 'Yesterday';
+  return d.toLocaleDateString([], {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: d.getFullYear() !== today.getFullYear() ? 'numeric' : undefined,
+  });
+}
+function fmtListTime(t) {
+  if (!t) return '';
+  const d = new Date(t);
+  if (sameDay(d, new Date())) return fmtTime(t);
+  if (Date.now() - t < 6 * 86400000) return d.toLocaleDateString([], { weekday: 'short' });
+  return d.toLocaleDateString([], { day: 'numeric', month: 'short' });
+}
+function fmtDuration(ms) {
+  if (ms == null) return '—';
+  const m = Math.round(ms / 60000);
+  if (m < 60) return `${m} min`;
+  const hrs = Math.floor(m / 60);
+  return hrs < 48 ? `${hrs} h ${m % 60} min` : `${Math.round(hrs / 24)} days`;
+}
+const displayName = (c) => c.name || c.profile_name || `+${c.wa_id}`;
+function initials(name) {
+  const parts = String(name).replace(/[^\p{L}\p{N} ]/gu, '').trim().split(/\s+/);
+  return ((parts[0]?.[0] || '#') + (parts[1]?.[0] || '')).toUpperCase();
+}
+function colorFor(seed) {
+  let hsh = 0;
+  for (const ch of String(seed)) hsh = (hsh * 31 + ch.charCodeAt(0)) >>> 0;
+  return `hsl(${hsh % 360} 45% 45%)`;
+}
+const avatar = (c, size = '') => h('div', { class: `avatar ${size}`, style: `background:${colorFor(c.wa_id)}` }, initials(displayName(c)));
+const userAvatar = (u) => h('div', { class: 'avatar', style: `background:${colorFor('u' + u.id)}`, title: u.name }, initials(u.name));
+const paramCount = (body) => Math.max(0, ...[...String(body).matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((m) => Number(m[1])));
+
+/** Same placeholders the server fills in automation texts, for quick replies typed by a team member. */
+function fillLocal(text, c = state.detail?.contact) {
+  const full = (c?.name || c?.profile_name || '').trim();
+  const vars = {
+    name: full || 'there',
+    first_name: full.split(/\s+/)[0] || 'there',
+    company: state.settings.company_name,
+    agent: state.user?.name || '',
+    recruiter: state.user?.name || '',
+  };
+  return String(text).replace(/\{\{\s*([a-z_]+)\s*\}\}/g, (m, k) => (k in vars ? vars[k] : m));
+}
+
+// ---------- toasts, modal, popover ----------
+function toast(msg, type = '') {
+  const el = h('div', { class: `toast ${type ? 'toast-' + type : ''}` }, msg);
+  $('#toasts').append(el);
+  setTimeout(() => el.remove(), type === 'error' ? 6000 : 3500);
+}
+
+function modal({ title, body, actions = [], wide = false }) {
+  const root = $('#modal-root');
+  const close = () => root.replaceChildren();
+  const foot = actions.length
+    ? h(
+        'div',
+        { class: 'modal-foot' },
+        actions.map((a) =>
+          h(
+            'button',
+            {
+              class: `btn ${a.primary ? 'btn-primary' : a.danger ? 'btn-danger' : 'btn-ghost'}`,
+              onclick: async (e) => {
+                if (!a.onClick) return close();
+                const btn = e.currentTarget;
+                btn.disabled = true;
+                try {
+                  if ((await a.onClick()) !== false) close();
+                } catch (err) {
+                  toast(err.message, 'error');
+                } finally {
+                  btn.disabled = false;
+                }
+              },
+            },
+            a.label
+          )
+        )
+      )
+    : null;
+  const box = h(
+    'div',
+    { class: `modal ${wide ? 'modal-wide' : ''}`, role: 'dialog', 'aria-modal': 'true' },
+    h('div', { class: 'modal-head' }, h('h3', {}, title), h('button', { class: 'icon-btn', onclick: close, 'aria-label': 'Close' }, '✕')),
+    h('div', { class: 'modal-body' }, body),
+    foot
+  );
+  root.replaceChildren(h('div', { class: 'modal-backdrop', onmousedown: (e) => e.target === e.currentTarget && close() }, box));
+  setTimeout(() => box.querySelector('.modal-body input:not([type=checkbox]):not([type=radio]), .modal-body textarea, .modal-body select')?.focus());
+  return close;
+}
+
+function confirmModal(title, text, label = 'Confirm', danger = true) {
+  return new Promise((resolve) => {
+    let done = false;
+    const close = modal({
+      title,
+      body: h('p', { style: 'margin:0' }, text),
+      actions: [
+        { label: 'Cancel' },
+        { label, danger, primary: !danger, onClick: () => ((done = true), resolve(true)) },
+      ],
+    });
+    const root = $('#modal-root');
+    const obs = new MutationObserver(() => {
+      if (!root.children.length) {
+        obs.disconnect();
+        if (!done) resolve(false);
+      }
+    });
+    obs.observe(root, { childList: true });
+    void close;
+  });
+}
+
+let popoverEl = null;
+function closePopover() {
+  popoverEl?.remove();
+  popoverEl = null;
+}
+function openPopover(anchor, content) {
+  closePopover();
+  const r = anchor.getBoundingClientRect();
+  popoverEl = h('div', { class: 'popover' }, content);
+  popoverEl.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 350)) + 'px';
+  popoverEl.style.bottom = window.innerHeight - r.top + 6 + 'px';
+  document.body.append(popoverEl);
+}
+document.addEventListener('mousedown', (e) => {
+  if (popoverEl && !popoverEl.contains(e.target)) closePopover();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (popoverEl) closePopover();
+  else $('#modal-root').replaceChildren();
+});
+
+const field = (label, control, hint) => h('label', { class: 'field' }, h('span', {}, label), control, hint ? h('span', { class: 'hint' }, hint) : null);
+
+const appName = () => state.config.appName || 'Team Inbox';
+const industrySample = () =>
+  (state.config.industries || []).find((i) => i.key === state.settings?.industry)?.sample || {
+    text: 'Hi, can you send me your pricing?',
+    keyword: 'price',
+  };
+
+// ---------- auth ----------
+let authMode = location.hash === '#signup' ? 'signup' : 'login';
+
+function renderLogin(message = '') {
+  const signup = authMode === 'signup' && state.config.signupEnabled;
+  const err = h('div', { class: 'form-error' }, message);
+  const company = h('input', { class: 'input', autocomplete: 'organization', required: true, placeholder: 'Acme Ltd' });
+  const name = h('input', { class: 'input', autocomplete: 'name', required: true });
+  const industry = h(
+    'select',
+    { class: 'input' },
+    (state.config.industries || []).map((i) => h('option', { value: i.key }, i.label))
+  );
+  const email = h('input', { class: 'input', type: 'email', autocomplete: 'username', required: true });
+  const password = h('input', {
+    class: 'input',
+    type: 'password',
+    autocomplete: signup ? 'new-password' : 'current-password',
+    required: true,
+    minlength: signup ? '8' : null,
+  });
+  const btn = h('button', { class: 'btn btn-primary', type: 'submit' }, signup ? 'Create workspace' : 'Sign in');
+  const switchMode = (mode) => (e) => {
+    e.preventDefault();
+    authMode = mode;
+    history.replaceState(null, '', mode === 'signup' ? '#signup' : location.pathname);
+    renderLogin();
+  };
+  const form = h(
+    'form',
+    {
+      class: 'login-card',
+      onsubmit: async (e) => {
+        e.preventDefault();
+        btn.disabled = true;
+        err.textContent = '';
+        try {
+          const r = signup
+            ? await api('POST', '/auth/signup', { company: company.value, industry: industry.value, name: name.value, email: email.value, password: password.value })
+            : await api('POST', '/auth/login', { email: email.value, password: password.value });
+          if (signup) history.replaceState(null, '', location.pathname);
+          await finishSignIn(r.token);
+        } catch (ex) {
+          err.textContent = ex.message;
+        } finally {
+          btn.disabled = false;
+        }
+      },
+    },
+    h('div', { class: 'logo' }, logoSvg()),
+    h('h1', {}, signup ? 'Start your free trial' : appName()),
+    h(
+      'p',
+      { class: 'muted' },
+      signup
+        ? `One WhatsApp number for your whole team. ${state.config.trialDays || 14} days free, no card needed.`
+        : 'Sign in to your team’s WhatsApp inbox'
+    ),
+    signup ? field('Company name', company) : null,
+    signup && state.config.industries?.length ? field('Industry', industry, 'Sets up pipeline stages, quick replies and automations for your field. You can change them all later.') : null,
+    signup ? field('Your name', name) : null,
+    field('Work email', email),
+    field('Password', password, signup ? 'At least 8 characters.' : null),
+    err,
+    btn,
+    !signup && state.config.demoAccounts?.length ? demoSignIns(err) : null,
+    state.config.signupEnabled
+      ? h(
+          'p',
+          { class: 'muted small', style: 'margin:14px 0 0;text-align:center' },
+          signup ? 'Already have an account? ' : 'New here? ',
+          h('a', { href: '#', onclick: switchMode(signup ? 'login' : 'signup') }, signup ? 'Sign in' : 'Create a workspace')
+        )
+      : null
+  );
+  $('#app').replaceChildren(h('div', { class: 'login-wrap' }, form));
+  (signup ? company : email).focus();
+}
+
+async function finishSignIn(token) {
+  state.token = token;
+  localStorage.setItem('hi_token', token);
+  if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
+  await boot();
+}
+
+const DEMO_ROLE_HINT = {
+  owner: 'Everything, incl. billing',
+  admin: 'Team, settings, automations',
+  manager: 'All chats, dashboard, automations',
+  agent: 'Works every chat',
+  limited_agent: 'Own and unassigned chats only',
+  viewer: 'Read-only',
+};
+
+function demoSignIns(err) {
+  const buttons = state.config.demoAccounts.map((a) =>
+    h(
+      'button',
+      {
+        class: 'btn demo-signin',
+        type: 'button',
+        title: `Sign in as ${a.email}`,
+        onclick: async (e) => {
+          const b = e.currentTarget;
+          b.disabled = true;
+          err.textContent = '';
+          try {
+            const r = await api('POST', '/auth/demo', { email: a.email });
+            await finishSignIn(r.token);
+          } catch (ex) {
+            err.textContent = ex.message;
+            b.disabled = false;
+          }
+        },
+      },
+      h('span', { class: 'demo-role' }, roleLabel(a.role)),
+      h('span', { class: 'muted small' }, DEMO_ROLE_HINT[a.role] || a.name)
+    )
+  );
+  return h(
+    'div',
+    { class: 'demo-signins' },
+    h('div', { class: 'demo-divider' }, h('span', {}, 'or try a demo account')),
+    ...buttons
+  );
+}
+
+function logoSvg() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 32 32');
+  svg.setAttribute('width', '18');
+  svg.setAttribute('height', '18');
+  for (const [y, w] of [[10, 16], [16, 12], [22, 7]]) {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', `M6 ${y}h${w}`);
+    p.setAttribute('stroke', 'white');
+    p.setAttribute('stroke-width', '3');
+    p.setAttribute('stroke-linecap', 'round');
+    svg.append(p);
+  }
+  return svg;
+}
+
+function logout() {
+  localStorage.removeItem('hi_token');
+  state.token = null;
+  state.user = null;
+  state.current = null;
+  state.detail = null;
+  socket?.disconnect();
+  socket = null;
+  history.replaceState(null, '', location.pathname);
+  renderLogin();
+}
+
+// ---------- boot ----------
+async function boot() {
+  state.config = await api('GET', '/config').catch(() => state.config);
+  if (!state.token) return renderLogin();
+  let b;
+  try {
+    b = await api('GET', '/bootstrap');
+  } catch (e) {
+    return renderLogin(state.token ? '' : e.message);
+  }
+  Object.assign(state, b);
+  connectSocket();
+  const m = location.hash.match(/^#c\/(\d+)/);
+  const s = location.hash.match(/^#settings(?:\/(\w+))?/);
+  if (s) {
+    state.view = 'settings';
+    state.settingsTab = s[1] || state.settingsTab;
+    if (/checkout=success/.test(location.hash)) toast('Thanks! Your subscription is being activated.');
+  }
+  if (!hasAccess()) {
+    state.view = 'settings';
+    state.settingsTab = can('billing') ? 'billing' : null;
+  }
+  renderShell();
+  if (state.view === 'inbox') await loadContacts();
+  if (m && state.view === 'inbox') openContact(Number(m[1]));
+}
+
+/** Re-read the workspace's access (trial/plan/suspension) and re-render if it changed. */
+const refreshAccess = debounce(async () => {
+  try {
+    const b = await api('GET', '/bootstrap');
+    const changed = b.workspace.access.ok !== state.workspace?.access?.ok;
+    Object.assign(state, b);
+    if (changed) {
+      if (!hasAccess()) {
+        state.view = 'settings';
+        state.settingsTab = can('billing') ? 'billing' : null;
+      }
+      renderShell();
+    }
+  } catch {
+    /* ignore */
+  }
+}, 300);
+
+function connectSocket() {
+  socket?.disconnect();
+  socket = io({ auth: { token: state.token } });
+  socket.on('connect_error', (e) => {
+    if (e.message === 'unauthorized') logout();
+  });
+  socket.on('disconnect', (reason) => {
+    // The server drops the connection when this user's role changes or they are deactivated.
+    if (reason === 'io server disconnect') boot().catch(() => {});
+  });
+  socket.on('connect', () => {
+    if (state.current) socket.emit('viewing', state.current);
+    if (state.view === 'inbox') loadContacts();
+  });
+  socket.on('presence', (p) => {
+    state.presence = p;
+    renderOnline();
+    renderList();
+    if (state.detail) renderChatHead();
+  });
+  socket.on('contact:update', (c) => {
+    const i = state.contacts.findIndex((x) => x.id === c.id);
+    if (i >= 0) state.contacts[i] = c;
+    if (state.detail?.contact.id === c.id) {
+      state.detail.contact = c;
+      renderChatHead();
+      renderSide();
+      updateComposerState();
+    }
+    renderList();
+    reloadListSoon();
+  });
+  socket.on('contact:delete', ({ id }) => {
+    state.contacts = state.contacts.filter((c) => c.id !== id);
+    if (state.current === id) closeChat();
+    renderList();
+  });
+  socket.on('message:new', (m) => {
+    upsertDetail('messages', m);
+    if (m.direction === 'in') {
+      notify(m);
+      if (state.current === m.contact_id && !document.hidden) markReadSoon(m.contact_id);
+    }
+  });
+  socket.on('message:update', (m) => upsertDetail('messages', m));
+  socket.on('note:new', (n) => upsertDetail('notes', n));
+  socket.on('event:new', (e) => upsertDetail('events', e));
+  socket.on('followup:update', (f) => {
+    if (state.detail?.contact.id !== f.contact_id) return;
+    const list = state.detail.followups;
+    const i = list.findIndex((x) => x.id === f.id);
+    if (i >= 0) list[i] = f;
+    else list.unshift(f);
+    renderSide();
+  });
+  socket.on('typing', ({ contactId, user }) => {
+    if (contactId !== state.current || user.id === state.user.id) return;
+    clearTimeout(typingTimers.get(user.id));
+    typingTimers.set(user.id, setTimeout(() => (typingTimers.delete(user.id), renderTyping()), 3500));
+    renderTyping(user.name);
+  });
+  socket.on('settings:update', (s) => (state.settings = s));
+  socket.on('templates:update', (t) => (state.templates = t));
+  socket.on('canned:update', (c) => (state.canned = c));
+  socket.on('users:update', (u) => {
+    state.users = u;
+    if (state.detail) renderChatHead();
+  });
+  socket.on('whatsapp:update', (w) => {
+    Object.assign(state.whatsapp, w);
+    renderTopbar();
+    if (state.view === 'settings' && state.settingsTab === 'setup') renderSettingsTab();
+  });
+}
+
+const reloadListSoon = debounce(() => loadContacts(), 400);
+const markReadSoon = debounce((cid) => {
+  if (state.current === cid && can('inbox.reply')) api('POST', `/contacts/${cid}/read`).catch(() => {});
+}, 600);
+
+function upsertDetail(key, item) {
+  if (state.detail?.contact.id !== item.contact_id) return;
+  const list = state.detail[key];
+  const i = list.findIndex((x) => x.id === item.id);
+  if (i >= 0) list[i] = item;
+  else list.push(item);
+  renderTimeline();
+}
+
+function notify(m) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  if (!document.hidden && state.current === m.contact_id) return;
+  const c = state.contacts.find((x) => x.id === m.contact_id);
+  if (c?.assigned_to && c.assigned_to !== state.user.id) return; // someone else's chat
+  const n = new Notification(c ? displayName(c) : 'New WhatsApp message', { body: m.body || `[${m.type}]`, tag: 'c' + m.contact_id });
+  n.onclick = () => {
+    window.focus();
+    showInbox();
+    openContact(m.contact_id);
+  };
+}
+
+function updateTitle() {
+  const unread = state.contacts.reduce((s, c) => s + (c.unread ? 1 : 0), 0);
+  document.title = unread ? `(${unread}) ${appName()}` : appName();
+}
+
+// ---------- shell ----------
+function renderShell() {
+  const top = h('header', { class: 'topbar', id: 'topbar' });
+  let main;
+  if (!hasAccess() && !can('billing') && !state.user.is_superadmin) main = renderLocked();
+  else main = state.view === 'inbox' && hasAccess() ? renderInbox() : renderSettings();
+  $('#app').replaceChildren(top, main);
+  renderTopbar();
+}
+
+function planBadge() {
+  const a = state.workspace?.access;
+  if (!a || !a.billingEnabled) return null;
+  const goBilling = () => {
+    state.settingsTab = 'billing';
+    showSettings(true);
+  };
+  if (a.reason === 'trial') {
+    return h(
+      'div',
+      { class: `demo-badge ${a.trialDaysLeft <= 3 ? '' : 'trial-badge'}` },
+      h('span', {}, `Trial: ${a.trialDaysLeft} day${a.trialDaysLeft === 1 ? '' : 's'} left`),
+      can('billing') ? h('button', { class: 'btn btn-sm', onclick: goBilling }, 'Choose plan') : null
+    );
+  }
+  if (a.reason === 'past_due') {
+    return h('div', { class: 'demo-badge' }, h('span', {}, 'Payment failed'), can('billing') ? h('button', { class: 'btn btn-sm', onclick: goBilling }, 'Update card') : null);
+  }
+  return null;
+}
+
+function renderTopbar() {
+  const top = $('#topbar');
+  if (!top) return;
+  const nav = (view, label) =>
+    h('button', { class: state.view === view ? 'active' : '', onclick: () => (view === 'inbox' ? showInbox() : showSettings()) }, label);
+  top.replaceChildren(
+    ...[
+      h('div', { class: 'brand' }, h('div', { class: 'logo' }, logoSvg()), state.workspace?.name || appName()),
+      hasAccess() ? h('nav', { class: 'nav' }, nav('inbox', 'Inbox'), nav('settings', MANAGE_PERMS.some(can) ? 'Settings' : 'Library')) : null,
+      hasAccess() && state.whatsapp.mock
+        ? h(
+            'div',
+            { class: 'demo-badge', title: 'No WhatsApp number connected yet. Nothing is sent to real phones.' },
+            h('span', {}, 'Demo mode'),
+            can('inbox.reply') ? h('button', { class: 'btn btn-sm', onclick: () => openSimulator() }, 'Simulate message') : null,
+            can('settings')
+              ? h('button', { class: 'btn btn-sm btn-primary', onclick: () => ((state.settingsTab = 'setup'), showSettings(true)) }, 'Connect WhatsApp')
+              : null
+          )
+        : null,
+      planBadge(),
+      h(
+        'div',
+        { class: 'topbar-right' },
+        h('div', { class: 'online', id: 'online', title: 'Online now' }),
+        h('span', { class: 'me' }, state.user.name),
+        h('button', { class: 'btn btn-ghost btn-sm', onclick: openAccount }, 'Account'),
+        h('button', { class: 'btn btn-ghost btn-sm', onclick: logout }, 'Sign out')
+      ),
+    ].filter(Boolean)
+  );
+  renderOnline();
+}
+
+/** Shown to team members when the workspace has no active plan or is suspended. */
+function renderLocked() {
+  const suspended = state.workspace?.access?.reason === 'suspended';
+  return h(
+    'div',
+    { class: 'login-wrap' },
+    h(
+      'div',
+      { class: 'login-card' },
+      h('h1', {}, suspended ? 'Workspace suspended' : 'Your trial has ended'),
+      h(
+        'p',
+        { class: 'muted' },
+        suspended
+          ? 'This workspace has been suspended. Please contact support.'
+          : 'Ask a workspace admin to choose a plan. Incoming messages are still being received and will be waiting for you.'
+      ),
+      h('button', { class: 'btn', onclick: () => location.reload() }, 'Check again')
+    )
+  );
+}
+
+function renderOnline() {
+  const el = $('#online');
+  if (!el) return;
+  const others = state.presence.online.filter((u) => u.id !== state.user.id);
+  el.replaceChildren(...others.slice(0, 6).map(userAvatar));
+  el.title = others.length ? `Online: ${others.map((u) => u.name).join(', ')}` : 'Nobody else online';
+}
+
+function showInbox() {
+  if (state.view === 'inbox' || !hasAccess()) return;
+  state.view = 'inbox';
+  history.replaceState(null, '', state.current ? `#c/${state.current}` : location.pathname);
+  renderShell();
+  loadContacts();
+  if (state.current) openContact(state.current);
+}
+function showSettings(force = false) {
+  if (state.view === 'settings' && !force) return;
+  state.view = 'settings';
+  socket?.emit('viewing', null);
+  history.replaceState(null, '', state.settingsTab ? `#settings/${state.settingsTab}` : '#settings');
+  renderShell();
+}
+
+// ---------- inbox ----------
+function renderInbox() {
+  const stageSel = h(
+    'select',
+    {
+      class: 'input input-sm',
+      value: state.stage,
+      onchange: (e) => {
+        state.stage = e.target.value;
+        loadContacts();
+      },
+    },
+    h('option', { value: '' }, 'All stages'),
+    (state.settings.stages || []).map((s) => h('option', { value: s }, s))
+  );
+  const listPane = h(
+    'aside',
+    { class: 'list-pane' },
+    h(
+      'div',
+      { class: 'list-head' },
+      h('div', { class: 'list-title-row' }, h('h2', {}, 'Conversations'), can('inbox.reply') ? h('button', { class: 'btn btn-primary btn-sm', onclick: openNewChat }, '+ New chat') : null),
+      h('input', {
+        class: 'input',
+        type: 'search',
+        placeholder: 'Search name, number, message or note…',
+        value: state.q,
+        oninput: debounce((e) => {
+          state.q = e.target.value;
+          loadContacts();
+        }, 250),
+      }),
+      h('div', { class: 'filter-tabs', id: 'filter-tabs' }),
+      stageSel
+    ),
+    h('div', { class: 'contact-list', id: 'contact-list' }, h('div', { class: 'loading' }, 'Loading…'))
+  );
+  const chat = h('section', { class: 'chat-pane', id: 'chat-pane' }, chatEmpty());
+  const side = h('aside', { class: 'side-pane', id: 'side-pane' });
+  return h('div', { class: `inbox ${state.current ? 'show-chat' : ''}`, id: 'inbox' }, listPane, chat, side);
+}
+
+const chatEmpty = () =>
+  h(
+    'div',
+    { class: 'chat-empty' },
+    h(
+      'div',
+      {},
+      h('h3', {}, 'Pick a conversation'),
+      h('div', {}, 'Everyone who messages your WhatsApp number shows up here for the whole team.'),
+      state.whatsapp.mock && can('inbox.reply') ? h('div', { style: 'margin-top:14px' }, h('button', { class: 'btn btn-primary', onclick: () => openSimulator() }, 'Simulate an incoming message')) : null
+    )
+  );
+
+let listSeq = 0;
+async function loadContacts() {
+  if (state.view !== 'inbox') return;
+  const seq = ++listSeq;
+  const qs = new URLSearchParams({ filter: state.filter });
+  if (state.stage) qs.set('stage', state.stage);
+  if (state.q.trim()) qs.set('q', state.q.trim());
+  try {
+    const d = await api('GET', '/contacts?' + qs);
+    if (seq !== listSeq) return;
+    state.contacts = d.contacts;
+    state.counts = d.counts;
+    renderList();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+function renderList() {
+  const tabs = $('#filter-tabs');
+  if (tabs) {
+    const defs = [
+      ['open', 'Open'],
+      ['mine', 'Mine'],
+      ['unassigned', 'Unassigned'],
+      ['closed', 'Closed'],
+      ['all', 'All'],
+    ];
+    tabs.replaceChildren(
+      ...defs.map(([key, label]) =>
+        h(
+          'button',
+          {
+            class: state.filter === key ? 'active' : '',
+            onclick: () => {
+              state.filter = key;
+              loadContacts();
+            },
+          },
+          label,
+          state.counts[key] != null ? h('span', { class: 'count' }, state.counts[key]) : null
+        )
+      )
+    );
+  }
+  const list = $('#contact-list');
+  if (!list) return;
+  updateTitle();
+  if (!state.contacts.length) {
+    list.replaceChildren(h('div', { class: 'empty' }, state.q ? 'No conversations match your search.' : 'No conversations here yet.'));
+    return;
+  }
+  list.replaceChildren(
+    ...state.contacts.map((c) => {
+      const viewers = (state.presence.viewing[c.id] || []).filter((v) => v.id !== state.user.id);
+      return h(
+        'button',
+        { class: `contact-item ${c.id === state.current ? 'active' : ''} ${c.unread ? 'unread' : ''}`, onclick: () => openContact(c.id) },
+        avatar(c),
+        h(
+          'div',
+          { class: 'ci-main' },
+          h('div', { class: 'ci-row' }, h('span', { class: 'ci-name' }, displayName(c)), h('span', { class: 'ci-time' }, fmtListTime(c.last_message_at || c.created_at))),
+          h(
+            'div',
+            { class: 'ci-row' },
+            h('span', { class: 'ci-preview' }, c.last_message_preview || 'No messages yet'),
+            c.unread ? h('span', { class: 'badge' }, c.unread) : null
+          ),
+          h(
+            'div',
+            { class: 'ci-meta' },
+            h('span', { class: 'pill pill-stage' }, c.stage),
+            h('span', { class: 'ci-assignee' }, c.assignee_name ? c.assignee_name : 'Unassigned'),
+            c.status === 'closed' ? h('span', { class: 'pill' }, 'Closed') : null,
+            viewers.length ? h('span', { title: `${viewers.map((v) => v.name).join(', ')} viewing` }, '👀') : null
+          )
+        )
+      );
+    })
+  );
+}
+
+async function openContact(cid) {
+  state.current = cid;
+  composerMode = 'reply';
+  socket?.emit('viewing', cid);
+  history.replaceState(null, '', `#c/${cid}`);
+  $('#inbox')?.classList.add('show-chat');
+  renderList();
+  const chat = $('#chat-pane');
+  if (!chat) return;
+  chat.replaceChildren(h('div', { class: 'loading' }, 'Loading conversation…'));
+  try {
+    const d = await api('GET', `/contacts/${cid}`);
+    if (state.current !== cid) return;
+    state.detail = d;
+    renderChat();
+    renderSide();
+    if (d.contact.unread && can('inbox.reply')) api('POST', `/contacts/${cid}/read`).catch(() => {});
+  } catch (e) {
+    toast(e.message, 'error');
+    closeChat();
+  }
+}
+
+function closeChat() {
+  state.current = null;
+  state.detail = null;
+  socket?.emit('viewing', null);
+  history.replaceState(null, '', location.pathname);
+  $('#inbox')?.classList.remove('show-chat', 'show-side');
+  $('#chat-pane')?.replaceChildren(chatEmpty());
+  $('#side-pane')?.replaceChildren();
+  renderList();
+}
+
+function renderChat() {
+  const chat = $('#chat-pane');
+  chat.replaceChildren(
+    h('div', { class: 'chat-head', id: 'chat-head' }),
+    h('div', { class: 'timeline', id: 'timeline' }),
+    h('div', { class: 'typing', id: 'typing' }),
+    buildComposer()
+  );
+  renderChatHead();
+  renderTimeline(true);
+  updateComposerState();
+}
+
+function renderChatHead() {
+  const head = $('#chat-head');
+  if (!head || !state.detail) return;
+  const c = state.detail.contact;
+  const viewers = (state.presence.viewing[c.id] || []).filter((v) => v.id !== state.user.id);
+  const reply = can('inbox.reply');
+  // Without inbox.assign you can only take a chat yourself or release your own.
+  const assignable = can('inbox.assign') ? activeUsers() : activeUsers().filter((u) => u.id === state.user.id);
+  const assign = h(
+    'select',
+    {
+      class: 'input input-sm',
+      title: 'Assigned to',
+      value: c.assigned_to ?? '',
+      disabled: !reply,
+      onchange: (e) => patchContact({ assigned_to: e.target.value ? Number(e.target.value) : null }),
+    },
+    h('option', { value: '' }, 'Unassigned'),
+    assignable.map((u) => h('option', { value: u.id }, u.id === state.user.id ? `${u.name} (me)` : u.name)),
+    c.assigned_to && !assignable.some((u) => u.id === c.assigned_to) ? h('option', { value: c.assigned_to }, c.assignee_name || 'Inactive user') : null
+  );
+  head.replaceChildren(
+    ...[
+    h('button', { class: 'icon-btn back-btn', onclick: closeChat, 'aria-label': 'Back' }, '←'),
+    avatar(c),
+    h('div', { class: 'chat-title' }, h('div', { class: 'chat-name' }, displayName(c)), h('div', { class: 'muted small' }, `+${c.wa_id} · ${c.stage}`)),
+    viewers.length ? h('span', { class: 'viewing-chip' }, `${viewers.map((v) => v.name).join(', ')} also viewing`) : null,
+    h(
+      'div',
+      { class: 'chat-actions' },
+      !c.assigned_to && reply ? h('button', { class: 'btn btn-sm', onclick: () => patchContact({ assigned_to: state.user.id }) }, 'Take it') : null,
+      assign,
+      reply ? h('button', { class: 'btn btn-sm', onclick: () => patchContact({ status: c.status === 'open' ? 'closed' : 'open' }) }, c.status === 'open' ? '✓ Close' : '↺ Reopen') : null,
+      state.whatsapp.mock && reply
+        ? h('button', { class: 'icon-btn', title: 'Simulate a reply from this contact', onclick: () => openSimulator(c) }, '💬')
+        : null,
+      h('button', { class: 'icon-btn side-toggle', title: 'Contact details', onclick: () => $('#inbox').classList.toggle('show-side') }, 'ⓘ'),
+      can('export') ? h('button', { class: 'icon-btn', title: 'Export conversation', onclick: exportChat }, '⤓') : null,
+      can('contacts.delete') ? h('button', { class: 'icon-btn', title: 'Delete conversation', onclick: deleteContact }, '🗑') : null
+    ),
+    ].filter(Boolean)
+  );
+}
+
+function renderTyping(name) {
+  const el = $('#typing');
+  if (el) el.textContent = name && typingTimers.size ? `${name} is typing…` : '';
+}
+
+// ----- timeline -----
+const blobCache = new Map();
+async function loadBlob(mediaId) {
+  if (!blobCache.has(mediaId)) {
+    blobCache.set(
+      mediaId,
+      api('GET', `/media/${encodeURIComponent(mediaId)}`).then((b) => URL.createObjectURL(b))
+    );
+  }
+  try {
+    return await blobCache.get(mediaId);
+  } catch (e) {
+    blobCache.delete(mediaId);
+    throw e;
+  }
+}
+
+function mediaEl(m) {
+  if (!m.media_id) return null;
+  if (m.type === 'image' || m.type === 'sticker') {
+    const img = h('img', { class: 'media-img', alt: m.body || 'Image from contact' });
+    loadBlob(m.media_id)
+      .then((u) => {
+        img.src = u;
+        img.onclick = () => window.open(u, '_blank');
+      })
+      .catch(() => img.replaceWith(h('div', { class: 'media-missing' }, '🖼 Image unavailable')));
+    return img;
+  }
+  const label = m.type === 'audio' ? '🎤 Voice message — play' : m.type === 'video' ? '🎬 Video — play' : `📎 ${m.filename || 'Document'} — download`;
+  const btn = h(
+    'button',
+    {
+      class: 'media-file',
+      onclick: async () => {
+        btn.disabled = true;
+        try {
+          const u = await loadBlob(m.media_id);
+          if (m.type === 'audio' || m.type === 'video') {
+            btn.replaceWith(h(m.type, { src: u, controls: true, autoplay: true }));
+          } else {
+            const a = h('a', { href: u, download: m.filename || `${m.type}-${m.id}` });
+            document.body.append(a);
+            a.click();
+            a.remove();
+            btn.disabled = false;
+          }
+        } catch (e) {
+          toast(e.message, 'error');
+          btn.disabled = false;
+        }
+      },
+    },
+    label
+  );
+  return btn;
+}
+
+function statusIcon(status) {
+  const map = { queued: ['🕓', 'Sending'], sent: ['✓', 'Sent'], delivered: ['✓✓', 'Delivered'], read: ['✓✓', 'Read'], failed: ['⚠', 'Failed'] };
+  const [icon, title] = map[status] || ['', status];
+  return h('span', { class: status === 'read' ? 'tick-read' : '', title }, icon);
+}
+
+function msgEl(m) {
+  const out = m.direction === 'out';
+  const auto = m.sender_type === 'automation';
+  const who = !out ? null : auto ? (m.user_name ? `⏰ Scheduled by ${m.user_name}` : '🤖 Automation') : m.user_name || 'Team';
+  return h(
+    'div',
+    { class: `msg ${out ? 'msg-out' : 'msg-in'} ${auto ? 'msg-auto' : ''} ${m.status === 'failed' ? 'msg-failed' : ''}` },
+    h(
+      'div',
+      { class: 'bubble' },
+      who ? h('div', { class: 'msg-who' }, who) : null,
+      m.template_name ? h('div', { class: 'msg-tpl' }, `📄 Template · ${m.template_name}`) : null,
+      mediaEl(m),
+      m.body ? h('div', { class: 'msg-body' }, m.body) : !m.media_id ? h('div', { class: 'msg-body muted' }, `[${m.type}]`) : null,
+      h('div', { class: 'msg-meta' }, fmtTime(m.created_at), out ? statusIcon(m.status) : null),
+      m.status === 'failed' ? h('div', { class: 'msg-error' }, `Not delivered: ${m.error || 'unknown error'}`) : null
+    )
+  );
+}
+
+function renderTimeline(forceBottom = false) {
+  const tl = $('#timeline');
+  if (!tl || !state.detail) return;
+  const nearBottom = tl.scrollHeight - tl.scrollTop - tl.clientHeight < 150;
+  const d = state.detail;
+  const items = [
+    ...d.messages.map((x) => ({ t: x.created_at, k: 0, x, el: msgEl })),
+    ...d.notes.map((x) => ({
+      t: x.created_at,
+      k: 1,
+      x,
+      el: (n) =>
+        h('div', { class: 'note' }, h('div', { class: 'note-head' }, `🔒 Internal note · ${n.user_name || 'Unknown'} · ${fmtTime(n.created_at)}`), h('div', { class: 'note-body' }, n.body)),
+    })),
+    ...d.events.map((x) => ({
+      t: x.created_at,
+      k: 2,
+      x,
+      el: (e) => h('div', { class: 'event' }, `${e.detail}${e.user_name ? ` · ${e.user_name}` : ''} · ${fmtTime(e.created_at)}`),
+    })),
+  ].sort((a, b) => a.t - b.t || a.k - b.k || a.x.id - b.x.id);
+
+  const nodes = [];
+  let lastDay = '';
+  for (const it of items) {
+    const day = new Date(it.t).toDateString();
+    if (day !== lastDay) {
+      nodes.push(h('div', { class: 'day-sep' }, fmtDay(it.t)));
+      lastDay = day;
+    }
+    nodes.push(it.el(it.x));
+  }
+  if (!nodes.length) nodes.push(h('div', { class: 'empty' }, 'No messages yet.'));
+  tl.replaceChildren(...nodes);
+  if (forceBottom || nearBottom) tl.scrollTop = tl.scrollHeight;
+}
+
+// ----- composer -----
+function buildComposer() {
+  if (!can('inbox.reply')) {
+    return h('div', { class: 'composer composer-readonly', id: 'composer' }, h('span', { class: 'muted small' }, `👁 Read-only: your role (${roleLabel(state.user.role)}) can view conversations but not reply.`));
+  }
+  const tab = (mode, label) =>
+    h(
+      'button',
+      {
+        'data-mode': mode,
+        onclick: () => {
+          composerMode = mode;
+          updateComposerState();
+          $('#composer-input').focus();
+        },
+      },
+      label
+    );
+  const ta = h('textarea', {
+    class: 'composer-input',
+    id: 'composer-input',
+    rows: '3',
+    onkeydown: (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        submitComposer();
+      }
+    },
+    oninput: throttle(() => {
+      if (composerMode === 'reply') socket?.emit('typing', state.current);
+    }, 2000),
+  });
+  return h(
+    'div',
+    { class: 'composer', id: 'composer' },
+    h('div', { class: 'composer-tabs' }, tab('reply', 'Reply on WhatsApp'), tab('note', 'Internal note')),
+    h('div', { class: 'window-banner hidden', id: 'window-banner' }),
+    ta,
+    h(
+      'div',
+      { class: 'composer-actions' },
+      h(
+        'div',
+        { class: 'composer-tools' },
+        h('button', { class: 'btn btn-ghost btn-sm', onclick: (e) => openQuickReplies(e.currentTarget) }, '⚡ Quick replies'),
+        h('button', { class: 'btn btn-ghost btn-sm', onclick: () => openTemplateSend() }, '📄 Template'),
+        h('button', { class: 'btn btn-ghost btn-sm', onclick: () => openFollowupModal() }, '⏰ Follow-up')
+      ),
+      h('button', { class: 'btn btn-primary', id: 'btn-send', onclick: submitComposer }, 'Send')
+    )
+  );
+}
+
+function updateComposerState() {
+  const comp = $('#composer');
+  const c = state.detail?.contact;
+  if (!comp || !c || !$('#composer-input')) return;
+  const closed = composerMode === 'reply' && !c.window_open;
+  comp.classList.toggle('note-mode', composerMode === 'note');
+  comp.querySelectorAll('.composer-tabs button').forEach((b) => b.classList.toggle('active', b.dataset.mode === composerMode));
+  const banner = $('#window-banner');
+  banner.classList.toggle('hidden', !closed);
+  banner.replaceChildren(
+    h('span', {}, c.last_inbound_at ? 'The 24-hour reply window is closed. WhatsApp only allows an approved template until the contact replies.' : 'This contact has not messaged yet. Start with an approved template.'),
+    h('button', { class: 'btn btn-sm', onclick: () => openTemplateSend() }, 'Send template')
+  );
+  const ta = $('#composer-input');
+  ta.disabled = closed;
+  ta.placeholder =
+    composerMode === 'note'
+      ? 'Write a note only your team can see… (Enter to save)'
+      : closed
+        ? 'Free-form replies are blocked until the contact writes again'
+        : 'Type a reply… (Enter to send, Shift+Enter for a new line)';
+  $('#btn-send').textContent = composerMode === 'note' ? 'Add note' : 'Send';
+  $('#btn-send').disabled = closed;
+}
+
+async function submitComposer() {
+  const ta = $('#composer-input');
+  const text = ta.value.trim();
+  const cid = state.current;
+  if (!text || !cid) return;
+  if (composerMode === 'reply' && !state.detail.contact.window_open) return;
+  const btn = $('#btn-send');
+  btn.disabled = true;
+  try {
+    if (composerMode === 'note') {
+      upsertDetail('notes', await api('POST', `/contacts/${cid}/notes`, { body: text }));
+    } else {
+      const m = await api('POST', `/contacts/${cid}/messages`, { kind: 'text', text });
+      upsertDetail('messages', m);
+      if (m.status === 'failed') toast(`Not delivered: ${m.error}`, 'error');
+    }
+    ta.value = '';
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    updateComposerState();
+    ta.focus();
+  }
+}
+
+function insertText(text) {
+  const ta = $('#composer-input');
+  if (!ta || ta.disabled) return toast('The reply window is closed. Use a template instead.', 'error');
+  const start = ta.selectionStart ?? ta.value.length;
+  ta.value = ta.value.slice(0, start) + text + ta.value.slice(ta.selectionEnd ?? start);
+  ta.focus();
+  ta.selectionStart = ta.selectionEnd = start + text.length;
+}
+
+function openQuickReplies(anchor) {
+  if (!state.canned.length) return toast('No quick replies yet. Add them under Settings → Quick replies.');
+  openPopover(
+    anchor,
+    state.canned.map((q) =>
+      h(
+        'button',
+        {
+          class: 'popover-item',
+          onclick: () => {
+            insertText(fillLocal(q.body));
+            closePopover();
+          },
+        },
+        h('strong', {}, q.title),
+        h('span', {}, q.body)
+      )
+    )
+  );
+}
+
+// ----- templates, new chat, follow-ups -----
+/** Template chooser with one input per {{n}} variable and a live preview. */
+function templateForm(contact, { placeholders = false, initial } = {}) {
+  if (!state.templates.length) {
+    return {
+      el: h('div', { class: 'callout' }, can('templates') ? 'No templates yet. Add your Meta-approved templates under Settings → Templates.' : 'No templates yet. Ask an admin or manager to add the approved WhatsApp templates.'),
+      value: () => null,
+      valid: () => false,
+    };
+  }
+  const sel = h(
+    'select',
+    { class: 'input', value: initial?.template_id ?? state.templates[0].id },
+    state.templates.map((t) => h('option', { value: t.id }, `${t.name} (${t.language})`))
+  );
+  const paramsBox = h('div');
+  const previewBox = h('div', { class: 'tpl-preview' });
+  let inputs = [];
+  const current = () => state.templates.find((t) => String(t.id) === sel.value) || state.templates[0];
+  const update = () => {
+    previewBox.textContent = current().body.replace(/\{\{\s*(\d+)\s*\}\}/g, (m, n) => inputs[n - 1]?.value || m);
+  };
+  const build = (values = []) => {
+    const t = current();
+    const first = (contact?.name || contact?.profile_name || '').split(/\s+/)[0];
+    inputs = Array.from({ length: paramCount(t.body) }, (_, i) =>
+      h('input', {
+        class: 'input',
+        value: values[i] ?? (i === 0 ? (placeholders ? '{{first_name}}' : first || '') : ''),
+        placeholder: `Value for {{${i + 1}}}`,
+        oninput: update,
+      })
+    );
+    paramsBox.replaceChildren(...inputs.map((inp, i) => field(`Variable {{${i + 1}}}`, inp)));
+    update();
+  };
+  sel.addEventListener('change', () => build());
+  build(initial?.params);
+  return {
+    el: h(
+      'div',
+      {},
+      field('Template', sel),
+      paramsBox,
+      placeholders ? h('div', { class: 'hint muted small', style: 'margin:-4px 0 10px' }, 'You can use {{first_name}}, {{name}}, {{agent}} or {{company}} in variables.') : null,
+      field('Preview', previewBox)
+    ),
+    value: () => ({ template_id: Number(sel.value), params: inputs.map((i) => i.value.trim()) }),
+    valid: () => inputs.every((i) => i.value.trim()),
+  };
+}
+
+function openTemplateSend() {
+  const c = state.detail?.contact;
+  if (!c) return;
+  const form = templateForm(c);
+  modal({
+    title: `Send template to ${displayName(c)}`,
+    body: h('div', {}, h('div', { class: 'callout callout-info' }, 'Templates can be sent any time, also outside the 24-hour window. Meta may charge per template message.'), form.el),
+    actions: [
+      { label: 'Cancel' },
+      {
+        label: 'Send template',
+        primary: true,
+        onClick: async () => {
+          if (!form.valid()) throw new Error('Fill in all template variables');
+          const m = await api('POST', `/contacts/${c.id}/messages`, { kind: 'template', ...form.value() });
+          upsertDetail('messages', m);
+          if (m.status === 'failed') toast(`Not delivered: ${m.error}`, 'error');
+        },
+      },
+    ],
+  });
+}
+
+function openNewChat() {
+  const phone = h('input', { class: 'input', placeholder: 'e.g. 447700900123', inputmode: 'tel' });
+  const name = h('input', { class: 'input', placeholder: 'Contact name (optional)' });
+  const form = templateForm(null);
+  modal({
+    title: 'Message a new contact',
+    body: h(
+      'div',
+      {},
+      field('WhatsApp number', phone, 'Full number with country code, digits only.'),
+      field('Name', name),
+      h('div', { class: 'callout callout-info' }, 'WhatsApp requires an approved template for the first message from your business.'),
+      form.el
+    ),
+    actions: [
+      { label: 'Cancel' },
+      {
+        label: 'Start conversation',
+        primary: true,
+        onClick: async () => {
+          if (!form.valid()) throw new Error('Choose a template and fill in its variables');
+          const r = await api('POST', '/contacts', { phone: phone.value, name: name.value, ...form.value() });
+          if (r.message.status === 'failed') toast(`Not delivered: ${r.message.error}`, 'error');
+          state.filter = 'open';
+          await loadContacts();
+          openContact(r.contact.id);
+        },
+      },
+    ],
+  });
+}
+
+function toLocalInput(t) {
+  const d = new Date(t);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function openFollowupModal() {
+  const c = state.detail?.contact;
+  if (!c) return;
+  let kind = c.window_open ? 'text' : 'template';
+  const tomorrow = new Date(Date.now() + 86400000);
+  tomorrow.setMinutes(0, 0, 0);
+  const when = h('input', { class: 'input', type: 'datetime-local', value: toLocalInput(tomorrow), min: toLocalInput(Date.now()) });
+  const text = h('textarea', { class: 'input', rows: '4', placeholder: 'Hi {{first_name}}, just checking in on your application…' });
+  const tpl = templateForm(c, { placeholders: true });
+  const cancel = h('input', { type: 'checkbox', checked: true });
+  const windowHint = h('div', { class: 'callout' });
+  const textBox = h('div', {}, windowHint, field('Message', text, 'Placeholders: {{first_name}}, {{name}}, {{agent}}, {{company}}'));
+  const tplBox = h('div', {}, tpl.el);
+  const seg = h('div', { class: 'seg' });
+  const refresh = () => {
+    seg.replaceChildren(
+      ...[
+        ['text', 'Text message'],
+        ['template', 'Template'],
+      ].map(([k, l]) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            class: kind === k ? 'active' : '',
+            onclick: () => {
+              kind = k;
+              refresh();
+            },
+          },
+          l
+        )
+      )
+    );
+    textBox.classList.toggle('hidden', kind !== 'text');
+    tplBox.classList.toggle('hidden', kind !== 'template');
+    const at = new Date(when.value).getTime();
+    const closesAt = (c.last_inbound_at || 0) + 86400000;
+    const ok = c.last_inbound_at && at < closesAt;
+    windowHint.className = ok ? 'callout callout-info' : 'callout';
+    windowHint.textContent = ok
+      ? `Plain text works until ${fmtDateTime(closesAt)} (24 hours after the contact's last message).`
+      : 'At this time the 24-hour window will be closed, so a plain text follow-up would fail. Use a template, or pick an earlier time.';
+  };
+  when.addEventListener('change', refresh);
+  refresh();
+  modal({
+    title: `Schedule follow-up for ${displayName(c)}`,
+    wide: true,
+    body: h('div', {}, field('Send at', when), seg, textBox, tplBox, h('label', { class: 'check' }, cancel, 'Cancel automatically if the contact replies first')),
+    actions: [
+      { label: 'Cancel' },
+      {
+        label: 'Schedule',
+        primary: true,
+        onClick: async () => {
+          const sendAt = new Date(when.value).getTime();
+          if (!sendAt) throw new Error('Pick a date and time');
+          const body = { send_at: sendAt, kind, cancel_on_reply: cancel.checked };
+          if (kind === 'text') body.body = text.value;
+          else {
+            if (!tpl.valid()) throw new Error('Fill in all template variables');
+            Object.assign(body, tpl.value());
+          }
+          await api('POST', `/contacts/${c.id}/followups`, body);
+          toast('Follow-up scheduled');
+        },
+      },
+    ],
+  });
+}
+
+// ----- side panel -----
+function renderSide() {
+  const side = $('#side-pane');
+  if (!side) return;
+  const focused = document.activeElement;
+  if (focused && side.contains(focused) && focused.matches('input, textarea')) {
+    sidePending = true;
+    return;
+  }
+  sidePending = false;
+  const d = state.detail;
+  if (!d) return side.replaceChildren();
+  const c = d.contact;
+
+  const reply = can('inbox.reply');
+  const stage = h(
+    'select',
+    { class: 'input input-sm', value: c.stage, disabled: !reply, onchange: (e) => patchContact({ stage: e.target.value }) },
+    [...new Set([...(state.settings.stages || []), c.stage])].map((s) => h('option', { value: s }, s))
+  );
+  const tagInput = h('input', {
+    class: 'input input-sm',
+    placeholder: 'Add tag and press Enter',
+    onkeydown: (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      const v = e.target.value.trim();
+      e.target.value = '';
+      if (v && !c.tags.includes(v)) patchContact({ tags: [...c.tags, v] });
+    },
+    onblur: () => sidePending && setTimeout(renderSide),
+  });
+  const tags = h(
+    'div',
+    { class: 'tags' },
+    c.tags.map((t) => h('span', { class: 'tag' }, t, reply ? h('button', { title: 'Remove tag', onclick: () => patchContact({ tags: c.tags.filter((x) => x !== t) }) }, '×') : null))
+  );
+
+  let windowText;
+  if (c.window_open) {
+    const left = c.last_inbound_at + 86400000 - Date.now();
+    windowText = h('span', { class: 'ok-text' }, `Open · ${Math.floor(left / 3600000)}h ${Math.floor((left % 3600000) / 60000)}m left`);
+  } else {
+    windowText = h('span', { class: 'warn-text' }, 'Closed · template only');
+  }
+
+  const fu = d.followups;
+  side.replaceChildren(
+    h(
+      'div',
+      { class: 'side-card' },
+      h(
+        'div',
+        { class: 'side-profile' },
+        avatar(c, 'lg'),
+        h(
+          'div',
+          { style: 'min-width:0' },
+          h('div', { class: 'side-name' }, displayName(c), reply ? h('button', { class: 'icon-btn', title: 'Edit name', onclick: editName }, '✎') : null),
+          h('div', { class: 'muted' }, `+${c.wa_id}`),
+          c.profile_name && c.profile_name !== c.name ? h('div', { class: 'muted small' }, `WhatsApp name: ${c.profile_name}`) : null
+        )
+      ),
+      field('Stage', stage),
+      h('div', { class: 'field' }, h('span', {}, 'Tags'), tags, reply ? tagInput : null),
+      h('div', { class: 'info-row' }, h('span', {}, 'Reply window'), windowText),
+      h('div', { class: 'info-row' }, h('span', {}, 'Assigned to'), h('span', {}, c.assignee_name || 'Nobody')),
+      h('div', { class: 'info-row' }, h('span', {}, 'First contact'), h('span', {}, fmtDateTime(c.created_at))),
+      h('div', { class: 'info-row' }, h('span', {}, 'Last message from contact'), h('span', {}, c.last_inbound_at ? fmtDateTime(c.last_inbound_at) : '—')),
+      h('div', { class: 'info-row' }, h('span', {}, 'Messages'), h('span', {}, String(d.messages.length)))
+    ),
+    h(
+      'div',
+      { class: 'side-card' },
+      h('div', { class: 'side-card-head' }, h('h4', {}, 'Follow-ups'), reply ? h('button', { class: 'btn btn-ghost btn-sm', onclick: openFollowupModal }, '+ Schedule') : null),
+      fu.length
+        ? fu.map((f) =>
+            h(
+              'div',
+              { class: 'followup' },
+              h(
+                'div',
+                { class: 'followup-top' },
+                h('span', { class: `pill pill-${f.status === 'sending' ? 'pending' : f.status}` }, f.status),
+                h('span', { class: 'muted small' }, fmtDateTime(f.send_at)),
+                f.status === 'pending' && reply ? h('button', { class: 'btn btn-ghost btn-sm', onclick: () => cancelFollowup(f.id) }, 'Cancel') : null
+              ),
+              h('div', { class: 'followup-body' }, f.kind === 'template' ? `📄 ${f.template_name || 'template'}` : f.body),
+              h('div', { class: 'muted small' }, f.rule_name ? `Rule: ${f.rule_name}` : f.created_by_name ? `By ${f.created_by_name}` : ''),
+              f.error && f.status !== 'pending' ? h('div', { class: f.status === 'failed' ? 'followup-error' : 'muted small' }, f.error) : null
+            )
+          )
+        : h('div', { class: 'muted small' }, 'Nothing scheduled.')
+    )
+  );
+}
+
+async function patchContact(fields) {
+  const cid = state.current;
+  try {
+    const c = await api('PATCH', `/contacts/${cid}`, fields);
+    if (state.detail?.contact.id === cid) {
+      state.detail.contact = c;
+      renderChatHead();
+      renderSide();
+    }
+  } catch (e) {
+    toast(e.message, 'error');
+    if (state.detail) renderChatHead();
+  }
+}
+
+function editName() {
+  const c = state.detail.contact;
+  const input = h('input', { class: 'input', value: c.name || '', placeholder: c.profile_name || 'Contact name' });
+  modal({
+    title: 'Edit contact name',
+    body: field('Name', input, 'Leave empty to use their WhatsApp profile name.'),
+    actions: [{ label: 'Cancel' }, { label: 'Save', primary: true, onClick: () => patchContact({ name: input.value }) }],
+  });
+}
+
+async function cancelFollowup(id) {
+  try {
+    await api('DELETE', `/followups/${id}`);
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+async function exportChat() {
+  const c = state.detail.contact;
+  try {
+    const blob = await api('GET', `/contacts/${c.id}/export`);
+    const url = URL.createObjectURL(blob);
+    const a = h('a', { href: url, download: `conversation-${c.wa_id}.txt` });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+async function deleteContact() {
+  const c = state.detail.contact;
+  const ok = await confirmModal('Delete conversation?', `This permanently deletes the full history with ${displayName(c)}, including notes. This cannot be undone.`, 'Delete');
+  if (!ok) return;
+  try {
+    await api('DELETE', `/contacts/${c.id}`);
+    closeChat();
+    loadContacts();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+// ----- demo mode simulator -----
+const simMemory = { phone: '447700900' + String(Math.floor(100 + Math.random() * 900)), name: 'Alex Morgan' };
+function openSimulator(contact) {
+  const phone = h('input', { class: 'input', value: contact ? contact.wa_id : simMemory.phone, disabled: !!contact });
+  const name = h('input', { class: 'input', value: contact ? contact.profile_name || contact.name || '' : simMemory.name, disabled: !!contact });
+  const sample = industrySample();
+  const text = h('textarea', { class: 'input', rows: '3', placeholder: sample.text });
+  modal({
+    title: contact ? `Simulate a reply from ${displayName(contact)}` : 'Simulate an incoming message',
+    body: h(
+      'div',
+      {},
+      h('div', { class: 'callout callout-info' }, 'Demo mode: this runs the same code path as a real WhatsApp webhook (auto-assign, auto-replies, follow-up cancelling). Nothing is sent to a phone.'),
+      field('Contact WhatsApp number', phone),
+      field('WhatsApp profile name', name),
+      field('Message', text, `Tip: include the word "${sample.keyword}" to trigger the sample keyword rule.`)
+    ),
+    actions: [
+      { label: 'Cancel' },
+      {
+        label: 'Send as contact',
+        primary: true,
+        onClick: async () => {
+          if (!contact) Object.assign(simMemory, { phone: phone.value, name: name.value });
+          const r = await api('POST', '/dev/simulate', { phone: phone.value, name: name.value, text: text.value });
+          if (!contact && r.contactId && state.view === 'inbox') {
+            await loadContacts();
+            openContact(r.contactId);
+          }
+        },
+      },
+    ],
+  });
+}
+
+function openAccount() {
+  const cur = h('input', { class: 'input', type: 'password', autocomplete: 'current-password' });
+  const next = h('input', { class: 'input', type: 'password', autocomplete: 'new-password' });
+  modal({
+    title: 'Your account',
+    body: h(
+      'div',
+      {},
+      h('p', { style: 'margin-top:0' }, `${state.user.name} · ${state.user.email} · ${state.user.role}`),
+      field('Current password', cur),
+      field('New password', next, 'At least 8 characters.')
+    ),
+    actions: [
+      { label: 'Close' },
+      {
+        label: 'Change password',
+        primary: true,
+        onClick: async () => {
+          await api('POST', '/me/password', { current: cur.value, next: next.value });
+          toast('Password changed');
+        },
+      },
+    ],
+  });
+}
+
+// ---------- settings ----------
+function settingsTabs() {
+  // Without an active plan only billing (and the operator panel) stay reachable.
+  const all = [
+    ['dashboard', 'Dashboard', 'reports'],
+    ['setup', 'WhatsApp connection', 'settings'],
+    ['team', 'Team', 'team'],
+    ['automation', 'Automation', 'settings'],
+    ['rules', 'Rules & follow-ups', 'automations'],
+    ['templates', 'Templates', null],
+    ['canned', 'Quick replies', null],
+    ['billing', 'Billing', 'billing'],
+  ];
+  const tabs = all
+    .filter(([k, , perm]) => (hasAccess() ? !perm || can(perm) : k === 'billing' && can('billing')))
+    .map(([k, l]) => [k, l]);
+  if (state.user?.is_superadmin) tabs.push(['platform', 'Platform (operator)']);
+  return tabs;
+}
+
+function renderSettings() {
+  const tabs = settingsTabs();
+  if (!tabs.some(([k]) => k === state.settingsTab)) state.settingsTab = tabs[0][0];
+  const body = h('div', { class: 'settings-body', id: 'settings-body' });
+  const nav = h(
+    'nav',
+    { class: 'settings-nav' },
+    tabs.map(([k, l]) =>
+      h(
+        'button',
+        {
+          class: state.settingsTab === k ? 'active' : '',
+          onclick: (e) => {
+            state.settingsTab = k;
+            history.replaceState(null, '', `#settings/${k}`);
+            nav.querySelectorAll('button').forEach((b) => b.classList.remove('active'));
+            e.currentTarget.classList.add('active');
+            renderSettingsTab();
+          },
+        },
+        l
+      )
+    )
+  );
+  setTimeout(renderSettingsTab);
+  return h('div', { class: 'settings' }, nav, body);
+}
+
+async function renderSettingsTab() {
+  const body = $('#settings-body');
+  if (!body) return;
+  body.replaceChildren(h('div', { class: 'loading' }, 'Loading…'));
+  const fn = {
+    dashboard: tabDashboard,
+    team: tabTeam,
+    automation: tabAutomation,
+    rules: tabRules,
+    templates: tabTemplates,
+    canned: tabCanned,
+    setup: tabSetup,
+    billing: tabBilling,
+    platform: tabPlatform,
+  }[state.settingsTab];
+  try {
+    const content = await fn();
+    if ($('#settings-body') === body) body.replaceChildren(...[content].flat(Infinity).filter((n) => n != null && n !== false));
+  } catch (e) {
+    body.replaceChildren(h('div', { class: 'callout' }, e.message));
+  }
+}
+
+async function tabDashboard() {
+  const s = await api('GET', '/stats');
+  const stat = (label, value) => h('div', { class: 'stat' }, h('div', { class: 'l' }, label), h('div', { class: 'v' }, value));
+  return [
+    h('h2', {}, 'Dashboard'),
+    h('p', { class: 'muted' }, 'How the team is keeping up with conversations.'),
+    h(
+      'div',
+      { class: 'stats' },
+      stat('Open conversations', s.totals.open),
+      stat('Waiting for reply', s.totals.awaiting_reply),
+      stat('Unassigned', s.totals.unassigned),
+      stat('New contacts (7 days)', s.totals.new_7d),
+      stat('Avg first response (7d)', fmtDuration(s.firstResponse.avg_ms)),
+      stat('Received (24h)', s.traffic.received_24h),
+      stat('Sent by team (24h)', s.traffic.sent_24h),
+      stat('Automated (24h)', s.traffic.automated_24h),
+      stat('Failed (24h)', s.traffic.failed_24h),
+      stat('Pending follow-ups', s.pendingFollowups)
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, 'Team workload'),
+      h(
+        'table',
+        { class: 'table' },
+        h('thead', {}, h('tr', {}, h('th', {}, 'Team member'), h('th', {}, 'Open chats'), h('th', {}, 'Waiting for reply'), h('th', {}, 'Messages sent (7d)'))),
+        h(
+          'tbody',
+          {},
+          s.team.map((u) =>
+            h('tr', {}, h('td', {}, u.name, u.active ? '' : ' (inactive)'), h('td', {}, u.open_chats), h('td', {}, u.awaiting_reply), h('td', {}, u.sent_7d))
+          )
+        )
+      )
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, 'Contacts by stage'),
+      h(
+        'table',
+        { class: 'table' },
+        h(
+          'tbody',
+          {},
+          (state.settings.stages || []).map((st) => h('tr', {}, h('td', {}, st), h('td', {}, s.stages.find((x) => x.stage === st)?.n || 0)))
+        )
+      )
+    ),
+  ];
+}
+
+async function tabTeam() {
+  const users = await api('GET', '/users');
+  state.users = users;
+  const name = h('input', { class: 'input', placeholder: 'Full name' });
+  const email = h('input', { class: 'input', type: 'email', placeholder: 'name@company.com' });
+  const pw = h('input', { class: 'input', type: 'text', placeholder: 'Temporary password (8+ characters)', autocomplete: 'off' });
+  const assignableRoles = (state.config.roles || []).filter((r) => r.key !== 'owner');
+  const roleOptions = (selected) => assignableRoles.map((r) => h('option', { value: r.key, selected: r.key === selected }, r.label));
+  const roleHint = h('span', { class: 'hint' });
+  const role = h('select', { class: 'input', onchange: () => (roleHint.textContent = assignableRoles.find((r) => r.key === role.value)?.description || '') }, roleOptions('agent'));
+  roleHint.textContent = assignableRoles.find((r) => r.key === 'agent')?.description || '';
+  const update = async (id, fields) => {
+    try {
+      state.users = await api('PATCH', `/users/${id}`, fields);
+      toast('Saved');
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+    renderSettingsTab();
+  };
+  return [
+    h('h2', {}, 'Team'),
+    h('p', { class: 'muted' }, 'Everyone here shares the same WhatsApp number. Each person\'s role decides what they can see and do.'),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, 'Roles'),
+      h(
+        'table',
+        { class: 'table roles-table' },
+        h('tbody', {}, (state.config.roles || []).map((r) => h('tr', {}, h('td', {}, h('strong', {}, r.label)), h('td', { class: 'muted' }, r.description))))
+      )
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h(
+        'table',
+        { class: 'table' },
+        h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Email'), h('th', {}, 'Role'), h('th', {}, 'Status'), h('th', {}, ''))),
+        h(
+          'tbody',
+          {},
+          users.map((u) =>
+            h(
+              'tr',
+              {},
+              h('td', {}, u.name),
+              h('td', {}, u.email),
+              h(
+                'td',
+                {},
+                u.role === 'owner'
+                  ? h('span', { class: 'pill pill-stage' }, 'Owner')
+                  : h(
+                      'select',
+                      { class: 'input input-sm', value: u.role, disabled: u.id === state.user.id, onchange: (e) => update(u.id, { role: e.target.value }) },
+                      roleOptions(u.role)
+                    )
+              ),
+              h('td', {}, u.active ? 'Active' : h('span', { class: 'muted' }, 'Deactivated')),
+              h(
+                'td',
+                { style: 'text-align:right' },
+                h(
+                  'button',
+                  {
+                    class: 'btn btn-ghost btn-sm',
+                    onclick: () => {
+                      const p = h('input', { class: 'input', type: 'text', autocomplete: 'off' });
+                      modal({
+                        title: `Set a new password for ${u.name}`,
+                        body: field('New password', p, 'At least 8 characters. Share it with them privately.'),
+                        actions: [{ label: 'Cancel' }, { label: 'Save', primary: true, onClick: () => update(u.id, { password: p.value }) }],
+                      });
+                    },
+                  },
+                  'Reset password'
+                ),
+                u.id !== state.user.id && u.role !== 'owner'
+                  ? h(
+                      'button',
+                      { class: 'btn btn-ghost btn-sm', onclick: () => update(u.id, { active: !u.active }) },
+                      u.active ? 'Deactivate' : 'Reactivate'
+                    )
+                  : null
+              )
+            )
+          )
+        )
+      )
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, 'Add a team member'),
+      h('div', { class: 'row' }, field('Name', name), field('Email', email)),
+      h('div', { class: 'row' }, field('Temporary password', pw), h('label', { class: 'field' }, h('span', {}, 'Role'), role, roleHint)),
+      h(
+        'button',
+        {
+          class: 'btn btn-primary',
+          onclick: async () => {
+            try {
+              state.users = await api('POST', '/users', { name: name.value, email: email.value, password: pw.value, role: role.value });
+              toast(`${name.value} added. Share the email and temporary password with them.`);
+              renderSettingsTab();
+            } catch (e) {
+              toast(e.message, 'error');
+            }
+          },
+        },
+        'Add member'
+      )
+    ),
+  ];
+}
+
+async function tabAutomation() {
+  const s = await api('GET', '/settings');
+  const company = h('input', { class: 'input', value: s.company_name });
+  const assign = h(
+    'select',
+    { class: 'input', value: s.auto_assign },
+    h('option', { value: 'off' }, 'Off: new chats stay unassigned'),
+    h('option', { value: 'round_robin' }, 'Round robin between agents'),
+    h('option', { value: 'least_busy' }, 'Agent with the fewest open chats')
+  );
+  const welcomeOn = h('input', { type: 'checkbox', checked: s.welcome_enabled });
+  const welcome = h('textarea', { class: 'input', rows: '4', value: s.welcome_text });
+  const ahOn = h('input', { type: 'checkbox', checked: s.after_hours_enabled });
+  const ahText = h('textarea', { class: 'input', rows: '4', value: s.after_hours_text });
+  const bh = s.business_hours;
+  const tz = h('input', { class: 'input', value: bh.timezone, list: 'tz-list' });
+  const tzList = h('datalist', { id: 'tz-list' }, (Intl.supportedValuesOf?.('timeZone') || []).map((z) => h('option', { value: z })));
+  const start = h('input', { class: 'input', type: 'time', value: bh.start });
+  const end = h('input', { class: 'input', type: 'time', value: bh.end });
+  const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const dayBoxes = [1, 2, 3, 4, 5, 6, 0].map((d) => ({ d, el: h('input', { type: 'checkbox', checked: bh.days.includes(d) }) }));
+  const stages = h('textarea', { class: 'input', rows: '2', value: s.stages.join(', ') });
+  const save = async () => {
+    try {
+      state.settings = await api('PUT', '/settings', {
+        company_name: company.value,
+        auto_assign: assign.value,
+        welcome_enabled: welcomeOn.checked,
+        welcome_text: welcome.value,
+        after_hours_enabled: ahOn.checked,
+        after_hours_text: ahText.value,
+        business_hours: { timezone: tz.value.trim(), start: start.value, end: end.value, days: dayBoxes.filter((x) => x.el.checked).map((x) => x.d) },
+        stages: stages.value.split(',').map((x) => x.trim()).filter(Boolean),
+      });
+      toast('Automation settings saved');
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  };
+  const ph = 'Placeholders: {{first_name}}, {{name}}, {{company}}, {{agent}}';
+  return [
+    h('h2', {}, 'Automation'),
+    h('p', { class: 'muted' }, 'Instant answers and routing for every new incoming message. At most one automatic reply is sent per incoming message: keyword rule first, then the after-hours reply, then the welcome message for first-time contacts.'),
+    h('div', { class: 'card' }, h('h3', {}, 'General'), field('Company name', company, 'Used in {{company}}.'), field('Auto-assign new conversations', assign, 'A team member who replies to an unassigned chat takes it automatically.'), field('Pipeline stages', stages, 'Comma-separated, in order. The first stage is used for new contacts.')),
+    h('div', { class: 'card' }, h('h3', {}, 'Welcome message'), h('label', { class: 'check' }, welcomeOn, 'Send to contacts who message for the first time'), field('Message', welcome, ph)),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, 'Working hours & after-hours reply'),
+      h('label', { class: 'check' }, ahOn, 'Auto-reply outside working hours (at most once every 12 hours per contact)'),
+      h('div', { class: 'field' }, h('span', {}, 'Working days'), h('div', { class: 'days' }, dayBoxes.map(({ d, el }) => h('label', {}, el, dayNames[d])))),
+      h('div', { class: 'row' }, field('Opens', start), field('Closes', end), field('Timezone', tz)),
+      tzList,
+      field('After-hours message', ahText, ph + ', {{hours}}')
+    ),
+    h('button', { class: 'btn btn-primary', onclick: save }, 'Save automation settings'),
+  ];
+}
+
+async function tabRules() {
+  const rules = await api('GET', '/rules');
+  const keyword = rules.filter((r) => r.kind === 'keyword');
+  const noReply = rules.filter((r) => r.kind === 'no_reply');
+  const del = async (r) => {
+    if (!(await confirmModal('Delete rule?', `Delete "${r.name}"? Pending follow-ups from this rule are cancelled.`, 'Delete'))) return;
+    await api('DELETE', `/rules/${r.id}`).catch((e) => toast(e.message, 'error'));
+    renderSettingsTab();
+  };
+  const toggle = async (r) => {
+    await api('PUT', `/rules/${r.id}`, { ...r, active: !r.active }).catch((e) => toast(e.message, 'error'));
+    renderSettingsTab();
+  };
+  const item = (r, sub) =>
+    h(
+      'div',
+      { class: 'list-item' },
+      h('div', { class: 'li-main' }, h('div', { class: 'li-title' }, r.name, h('span', { class: `pill ${r.active ? 'pill-sent' : 'pill-cancelled'}` }, r.active ? 'Active' : 'Paused')), h('div', { class: 'li-sub' }, sub)),
+      h(
+        'div',
+        { class: 'li-actions' },
+        h('button', { class: 'btn btn-ghost btn-sm', onclick: () => toggle(r) }, r.active ? 'Pause' : 'Activate'),
+        h('button', { class: 'btn btn-ghost btn-sm', onclick: () => ruleModal(r.kind, r) }, 'Edit'),
+        h('button', { class: 'btn btn-ghost btn-sm', onclick: () => del(r) }, 'Delete')
+      )
+    );
+  return [
+    h('h2', {}, 'Rules & follow-ups'),
+    h('p', { class: 'muted' }, 'Answer common questions automatically and follow up with contacts who go quiet.'),
+    h(
+      'div',
+      { class: 'card' },
+      h('div', { class: 'card-head' }, h('h3', {}, 'Keyword auto-replies'), h('button', { class: 'btn btn-primary btn-sm', onclick: () => ruleModal('keyword') }, '+ Add rule')),
+      keyword.length
+        ? keyword.map((r) =>
+            item(
+              r,
+              [
+                `When a message ${r.match_type === 'exact' ? 'is exactly' : 'contains'}: ${r.keywords}`,
+                r.reply_text && `→ reply: “${r.reply_text}”`,
+                r.set_stage && `→ move to stage ${r.set_stage}`,
+                r.add_tag && `→ add tag ${r.add_tag}`,
+              ]
+                .filter(Boolean)
+                .join('\n')
+            )
+          )
+        : h('div', { class: 'muted' }, 'No keyword rules yet. Example: when a message contains "salary, pay", reply with your pay range.')
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h('div', { class: 'card-head' }, h('h3', {}, 'Automatic follow-ups when the contact does not reply'), h('button', { class: 'btn btn-primary btn-sm', onclick: () => ruleModal('no_reply') }, '+ Add follow-up')),
+      h('p', { class: 'muted small', style: 'margin-top:0' }, 'Scheduled every time a team member messages a contact, cancelled as soon as the contact answers. After 24 hours of silence only templates can be delivered.'),
+      noReply.length
+        ? noReply.map((r) =>
+            item(r, `After ${r.delay_hours} h without a reply → ${r.template_id ? `template ${r.template_name || '(deleted)'} ${r.template_params.length ? `(${r.template_params.join(', ')})` : ''}` : `text: “${r.reply_text}”`}`)
+          )
+        : h('div', { class: 'muted' }, 'No automatic follow-ups yet.')
+    ),
+  ];
+}
+
+function ruleModal(kind, rule) {
+  const r = rule || { kind, active: true, match_type: 'contains', delay_hours: 48, template_params: [] };
+  const name = h('input', { class: 'input', value: r.name || '' });
+  const active = h('input', { type: 'checkbox', checked: r.active });
+  const reply = h('textarea', { class: 'input', rows: '3', value: r.reply_text || '' });
+  let body;
+  let collect;
+  if (kind === 'keyword') {
+    const keywords = h('input', { class: 'input', value: r.keywords || '', placeholder: 'salary, pay, wage' });
+    const match = h('select', { class: 'input', value: r.match_type }, h('option', { value: 'contains' }, 'Message contains any keyword'), h('option', { value: 'exact' }, 'Message is exactly a keyword'));
+    const stage = h('select', { class: 'input', value: r.set_stage || '' }, h('option', { value: '' }, "Don't change"), (state.settings.stages || []).map((s) => h('option', { value: s }, s)));
+    const tag = h('input', { class: 'input', value: r.add_tag || '', placeholder: 'e.g. asked-salary' });
+    body = h(
+      'div',
+      {},
+      field('Rule name', name),
+      field('Keywords', keywords, 'Comma-separated, not case-sensitive. Whole words only.'),
+      field('Match', match),
+      field('Auto-reply (optional)', reply, 'Placeholders: {{first_name}}, {{name}}, {{company}}, {{agent}}'),
+      h('div', { class: 'row' }, field('Move to stage', stage), field('Add tag', tag)),
+      h('label', { class: 'check' }, active, 'Active')
+    );
+    collect = () => ({ kind, name: name.value, active: active.checked, keywords: keywords.value, match_type: match.value, reply_text: reply.value, set_stage: stage.value || null, add_tag: tag.value });
+  } else {
+    const delay = h('input', { class: 'input', type: 'number', min: '1', max: '720', step: '1', value: r.delay_hours });
+    let useTpl = !!r.template_id || !rule;
+    const tpl = templateForm(null, { placeholders: true, initial: r.template_id ? { template_id: r.template_id, params: r.template_params } : undefined });
+    const tplBox = h('div', {}, tpl.el);
+    const textBox = h('div', {}, field('Message', reply, 'Only delivered if the 24-hour window is still open at send time.'));
+    const seg = h('div', { class: 'seg' });
+    const refresh = () => {
+      seg.replaceChildren(
+        h('button', { type: 'button', class: useTpl ? 'active' : '', onclick: () => ((useTpl = true), refresh()) }, 'Template (recommended)'),
+        h('button', { type: 'button', class: !useTpl ? 'active' : '', onclick: () => ((useTpl = false), refresh()) }, 'Text message')
+      );
+      tplBox.classList.toggle('hidden', !useTpl);
+      textBox.classList.toggle('hidden', useTpl);
+    };
+    refresh();
+    body = h('div', {}, field('Name', name), field('Hours without a reply', delay), seg, tplBox, textBox, h('label', { class: 'check' }, active, 'Active'));
+    collect = () => {
+      const t = useTpl ? tpl.value() : null;
+      if (useTpl && !t) throw new Error('Add a template first');
+      return { kind, name: name.value, active: active.checked, delay_hours: Number(delay.value), reply_text: useTpl ? null : reply.value, template_id: t?.template_id || null, template_params: t?.params || [] };
+    };
+  }
+  modal({
+    title: rule ? 'Edit rule' : kind === 'keyword' ? 'New keyword rule' : 'New automatic follow-up',
+    wide: true,
+    body,
+    actions: [
+      { label: 'Cancel' },
+      {
+        label: 'Save',
+        primary: true,
+        onClick: async () => {
+          const data = collect();
+          await api(rule ? 'PUT' : 'POST', rule ? `/rules/${rule.id}` : '/rules', data);
+          renderSettingsTab();
+        },
+      },
+    ],
+  });
+}
+
+async function tabTemplates() {
+  const list = await api('GET', '/templates');
+  state.templates = list;
+  const sync = async (btn) => {
+    btn.disabled = true;
+    try {
+      const r = await api('POST', '/templates/sync');
+      toast(`Imported ${r.imported} approved template(s)${r.skipped ? `, skipped ${r.skipped} not approved` : ''}`);
+      renderSettingsTab();
+    } catch (e) {
+      toast(e.message, 'error');
+      btn.disabled = false;
+    }
+  };
+  const del = async (t) => {
+    if (!(await confirmModal('Remove template?', `Remove "${t.name}" from the inbox? This does not delete it in Meta.`, 'Remove'))) return;
+    await api('DELETE', `/templates/${t.id}`).catch((e) => toast(e.message, 'error'));
+    renderSettingsTab();
+  };
+  return [
+    h('h2', {}, 'Message templates'),
+    h('p', { class: 'muted' }, 'WhatsApp only lets your business start a conversation, or write after 24 hours of silence, with a template Meta has approved. Create them in WhatsApp Manager, then add or sync them here with the exact same name and language.'),
+    h(
+      'div',
+      { class: 'card' },
+      h(
+        'div',
+        { class: 'card-head' },
+        h('h3', {}, `${list.length} template${list.length === 1 ? '' : 's'}`),
+        can('templates')
+          ? h(
+              'div',
+              { class: 'row' },
+              state.whatsapp.account?.waba_id ? h('button', { class: 'btn btn-sm', onclick: (e) => sync(e.currentTarget) }, '↻ Sync from Meta') : null,
+              h('button', { class: 'btn btn-primary btn-sm', onclick: () => templateModal() }, '+ Add template')
+            )
+          : null
+      ),
+      list.length
+        ? list.map((t) =>
+            h(
+              'div',
+              { class: 'list-item' },
+              h('div', { class: 'li-main' }, h('div', { class: 'li-title' }, h('code', {}, t.name), h('span', { class: 'pill' }, t.language), t.category ? h('span', { class: 'pill' }, t.category) : null), h('div', { class: 'li-sub' }, t.body)),
+              can('templates')
+                ? h('div', { class: 'li-actions' }, h('button', { class: 'btn btn-ghost btn-sm', onclick: () => templateModal(t) }, 'Edit'), h('button', { class: 'btn btn-ghost btn-sm', onclick: () => del(t) }, 'Remove'))
+                : null
+            )
+          )
+        : h('div', { class: 'muted' }, 'No templates yet.')
+    ),
+  ];
+}
+
+function templateModal(t) {
+  const name = h('input', { class: 'input', value: t?.name || '', placeholder: 'application_followup' });
+  const lang = h('input', { class: 'input', value: t?.language || 'en_US' });
+  const cat = h('select', { class: 'input', value: t?.category || 'utility' }, ['utility', 'marketing', 'authentication'].map((c) => h('option', { value: c }, c)));
+  const body = h('textarea', { class: 'input', rows: '5', value: t?.body || '', placeholder: 'Hi {{1}}, this is {{2}} from the team…' });
+  modal({
+    title: t ? 'Edit template' : 'Add template',
+    wide: true,
+    body: h('div', {}, field('Name (exactly as in Meta)', name), h('div', { class: 'row' }, field('Language code', lang), field('Category', cat)), field('Body text', body, 'Copy the approved body, including {{1}}, {{2}}… variables.')),
+    actions: [
+      { label: 'Cancel' },
+      {
+        label: 'Save',
+        primary: true,
+        onClick: async () => {
+          state.templates = await api(t ? 'PUT' : 'POST', t ? `/templates/${t.id}` : '/templates', { name: name.value, language: lang.value, category: cat.value, body: body.value });
+          renderSettingsTab();
+        },
+      },
+    ],
+  });
+}
+
+async function tabCanned() {
+  const del = async (q) => {
+    if (!(await confirmModal('Delete quick reply?', `Delete "${q.title}"?`, 'Delete'))) return;
+    state.canned = await api('DELETE', `/canned/${q.id}`).catch((e) => (toast(e.message, 'error'), state.canned));
+    renderSettingsTab();
+  };
+  return [
+    h('h2', {}, 'Quick replies'),
+    h('p', { class: 'muted' }, 'Saved answers the whole team can insert with one click. {{first_name}}, {{name}}, {{company}} and {{agent}} are filled in automatically.'),
+    h(
+      'div',
+      { class: 'card' },
+      h('div', { class: 'card-head' }, h('h3', {}, `${state.canned.length} quick replies`), can('canned') ? h('button', { class: 'btn btn-primary btn-sm', onclick: () => cannedModal() }, '+ Add') : null),
+      state.canned.length
+        ? state.canned.map((q) =>
+            h(
+              'div',
+              { class: 'list-item' },
+              h('div', { class: 'li-main' }, h('div', { class: 'li-title' }, q.title), h('div', { class: 'li-sub' }, q.body)),
+              can('canned') ? h('div', { class: 'li-actions' }, h('button', { class: 'btn btn-ghost btn-sm', onclick: () => cannedModal(q) }, 'Edit'), h('button', { class: 'btn btn-ghost btn-sm', onclick: () => del(q) }, 'Delete')) : null
+            )
+          )
+        : h('div', { class: 'muted' }, 'No quick replies yet.')
+    ),
+  ];
+}
+
+function cannedModal(q) {
+  const title = h('input', { class: 'input', value: q?.title || '' });
+  const body = h('textarea', { class: 'input', rows: '5', value: q?.body || '' });
+  modal({
+    title: q ? 'Edit quick reply' : 'New quick reply',
+    body: h('div', {}, field('Title', title), field('Text', body)),
+    actions: [
+      { label: 'Cancel' },
+      {
+        label: 'Save',
+        primary: true,
+        onClick: async () => {
+          state.canned = await api(q ? 'PUT' : 'POST', q ? `/canned/${q.id}` : '/canned', { title: title.value, body: body.value });
+          renderSettingsTab();
+        },
+      },
+    ],
+  });
+}
+
+function copyRow(label, value) {
+  return h(
+    'div',
+    { class: 'info-row', style: 'align-items:center' },
+    h('span', {}, label),
+    h(
+      'span',
+      { style: 'display:flex;gap:6px;align-items:center;min-width:0' },
+      h('code', {}, value),
+      h(
+        'button',
+        {
+          class: 'btn btn-ghost btn-sm',
+          onclick: () => navigator.clipboard.writeText(value).then(() => toast('Copied'), () => toast('Copy failed', 'error')),
+        },
+        'Copy'
+      )
+    )
+  );
+}
+
+async function tabSetup() {
+  const w = await api('GET', '/whatsapp');
+  Object.assign(state.whatsapp, w);
+  const a = w.account;
+  const phoneId = h('input', { class: 'input', value: a?.phone_number_id || '', placeholder: 'e.g. 106540352242922', inputmode: 'numeric' });
+  const wabaId = h('input', { class: 'input', value: a?.waba_id || '', placeholder: 'e.g. 102290129340398', inputmode: 'numeric' });
+  const token = h('input', { class: 'input', type: 'password', autocomplete: 'off', placeholder: a ? 'Saved — leave empty to keep' : 'EAAG…' });
+  const secret = h('input', { class: 'input', type: 'password', autocomplete: 'off', placeholder: a ? 'Saved — leave empty to keep' : '32 characters' });
+  const save = async (btn) => {
+    btn.disabled = true;
+    try {
+      const r = await api('PUT', '/whatsapp', { phone_number_id: phoneId.value, waba_id: wabaId.value, access_token: token.value, app_secret: secret.value });
+      Object.assign(state.whatsapp, r);
+      toast(`Connected ${r.account.display_phone || ''}`.trim());
+      renderTopbar();
+      renderSettingsTab();
+    } catch (e) {
+      toast(e.message, 'error');
+      btn.disabled = false;
+    }
+  };
+  const disconnectNumber = async () => {
+    if (!(await confirmModal('Disconnect WhatsApp?', 'The inbox goes back to demo mode and stops sending and receiving until you connect again. Conversation history is kept.', 'Disconnect'))) return;
+    try {
+      Object.assign(state.whatsapp, await api('DELETE', '/whatsapp'));
+      renderTopbar();
+      renderSettingsTab();
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  };
+  return [
+    h('h2', {}, 'WhatsApp connection'),
+    h('p', { class: 'muted' }, 'Connect your company’s WhatsApp number through the official WhatsApp Business Cloud API. Your access token and app secret are stored encrypted.'),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, 'Status'),
+      a
+        ? [
+            h('div', { class: 'info-row' }, h('span', {}, 'Number'), h('span', { class: 'ok-text' }, `${a.display_phone || a.phone_number_id} · connected`)),
+            a.verified_name ? h('div', { class: 'info-row' }, h('span', {}, 'Business name'), h('span', {}, a.verified_name)) : null,
+            h('div', { class: 'info-row' }, h('span', {}, 'Connected since'), h('span', {}, fmtDateTime(a.connected_at))),
+          ]
+        : h('div', { class: 'info-row' }, h('span', {}, 'Number'), h('span', { class: 'warn-text' }, 'Not connected: demo mode'))
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, '1. Create your Meta app'),
+      h(
+        'ol',
+        { class: 'steps' },
+        h('li', {}, 'At developers.facebook.com create a Business app and add the WhatsApp product.'),
+        h('li', {}, 'Add and verify your company number. It must not be active in the WhatsApp phone app.'),
+        h('li', {}, 'In Business Settings create a System User with a permanent token that has whatsapp_business_messaging and whatsapp_business_management.')
+      )
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, '2. Enter your credentials'),
+      h('div', { class: 'row' }, field('Phone number ID', phoneId, 'WhatsApp → API Setup. Not the phone number itself.'), field('WhatsApp Business Account ID', wabaId, 'Needed to sync your templates.')),
+      field('Permanent access token', token),
+      field('App secret', secret, 'App settings → Basic. Used to verify that messages really come from Meta.'),
+      h(
+        'div',
+        { class: 'row' },
+        h('button', { class: 'btn btn-primary', onclick: (e) => save(e.currentTarget) }, a ? 'Update connection' : 'Test & connect'),
+        a ? h('button', { class: 'btn btn-ghost', onclick: disconnectNumber }, 'Disconnect') : null
+      )
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, '3. Point Meta’s webhook here'),
+      h('p', { class: 'muted small', style: 'margin-top:0' }, 'In your Meta app under WhatsApp → Configuration → Edit, paste these two values, click Verify and save, then subscribe to the "messages" webhook field.'),
+      copyRow('Callback URL', w.webhookUrl),
+      copyRow('Verify token', w.verifyToken)
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, '4. Bring in your templates'),
+      h('p', { class: 'muted small', style: 'margin:0' }, 'Create message templates in WhatsApp Manager. Once approved, go to Templates → Sync from Meta.')
+    ),
+  ];
+}
+
+async function tabBilling() {
+  const b = await api('GET', '/billing');
+  const statusText = {
+    trial: `Free trial · ${b.trialDaysLeft} day${b.trialDaysLeft === 1 ? '' : 's'} left (until ${b.trialEndsAt ? fmtDateTime(b.trialEndsAt) : '—'})`,
+    subscribed: `Subscribed${b.currentPeriodEnd ? ` · renews ${fmtDateTime(b.currentPeriodEnd)}` : ''}`,
+    past_due: 'Payment failed. Update your card to avoid interruption.',
+    subscription_required: 'Trial ended. Choose a plan to keep using the inbox.',
+    suspended: 'Workspace suspended. Contact support.',
+    billing_off: 'Billing is not enabled on this server.',
+  }[b.reason];
+  const go = async (path, btn) => {
+    btn.disabled = true;
+    try {
+      const { url } = await api('POST', path);
+      location.href = url;
+    } catch (e) {
+      toast(e.message, 'error');
+      btn.disabled = false;
+    }
+  };
+  const subscribed = b.reason === 'subscribed' || b.reason === 'past_due';
+  return [
+    h('h2', {}, 'Billing'),
+    h('p', { class: 'muted' }, 'You pay per active team member. Payments are handled securely by Stripe.'),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, 'Your plan'),
+      h('div', { class: 'info-row' }, h('span', {}, 'Status'), h('span', { class: b.ok ? 'ok-text' : 'warn-text' }, statusText || b.reason)),
+      h('div', { class: 'info-row' }, h('span', {}, 'Active seats'), h('span', {}, String(b.seats))),
+      b.priceLabel ? h('div', { class: 'info-row' }, h('span', {}, 'Price'), h('span', {}, b.priceLabel)) : null,
+      b.billingEnabled
+        ? h(
+            'div',
+            { class: 'row', style: 'margin-top:12px' },
+            !subscribed ? h('button', { class: 'btn btn-primary', onclick: (e) => go('/billing/checkout', e.currentTarget) }, 'Choose plan') : null,
+            b.hasCustomer ? h('button', { class: 'btn', onclick: (e) => go('/billing/portal', e.currentTarget) }, 'Manage billing & invoices') : null
+          )
+        : null
+    ),
+    b.ok ? null : h('div', { class: 'callout' }, 'Incoming messages are still stored while the plan is inactive, so nothing is lost. Sending and automations resume as soon as the plan is active.'),
+  ];
+}
+
+async function tabPlatform() {
+  const list = await api('GET', '/platform/workspaces');
+  const act = async (id, body) => {
+    try {
+      await api('PATCH', `/platform/workspaces/${id}`, body);
+      toast('Updated');
+      renderSettingsTab();
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  };
+  return [
+    h('h2', {}, 'Platform'),
+    h('p', { class: 'muted' }, 'All customer workspaces. Only platform operators see this page.'),
+    h(
+      'div',
+      { class: 'card', style: 'max-width:none' },
+      h(
+        'table',
+        { class: 'table' },
+        h(
+          'thead',
+          {},
+          h(
+            'tr',
+            {},
+            ['Workspace', 'Owner', 'Number', 'Users', 'Contacts', 'Msgs 30d', 'Plan', 'Created', ''].map((t) => h('th', {}, t))
+          )
+        ),
+        h(
+          'tbody',
+          {},
+          list.map((w) => {
+            const trialLeft = w.trial_ends_at ? Math.ceil((w.trial_ends_at - Date.now()) / 86400000) : null;
+            const plan = w.status === 'suspended' ? 'Suspended' : w.subscription_status || (trialLeft > 0 ? `Trial (${trialLeft}d)` : 'Trial ended');
+            return h(
+              'tr',
+              {},
+              h('td', {}, w.name),
+              h('td', {}, w.owner_email || '—'),
+              h('td', {}, w.phone || h('span', { class: 'muted' }, 'demo')),
+              h('td', {}, w.users),
+              h('td', {}, w.contacts),
+              h('td', {}, w.messages_30d),
+              h('td', {}, plan),
+              h('td', {}, new Date(w.created_at).toLocaleDateString()),
+              h(
+                'td',
+                { style: 'text-align:right;white-space:nowrap' },
+                h('button', { class: 'btn btn-ghost btn-sm', onclick: () => act(w.id, { extend_trial_days: 14 }) }, '+14d trial'),
+                w.id !== state.user.workspace_id
+                  ? h(
+                      'button',
+                      { class: 'btn btn-ghost btn-sm', onclick: () => act(w.id, { status: w.status === 'suspended' ? 'active' : 'suspended' }) },
+                      w.status === 'suspended' ? 'Reactivate' : 'Suspend'
+                    )
+                  : null
+              )
+            );
+          })
+        )
+      )
+    ),
+  ];
+}
+
+// ---------- go ----------
+window.addEventListener('focus', () => {
+  if (state.current && state.detail?.contact.unread) markReadSoon(state.current);
+});
+setInterval(() => {
+  // keep "x hours left" in the reply-window info fresh
+  if (state.detail) {
+    const c = state.detail.contact;
+    const open = !!c.last_inbound_at && Date.now() - c.last_inbound_at < 86400000;
+    if (open !== c.window_open) {
+      c.window_open = open;
+      updateComposerState();
+    }
+    renderSide();
+  }
+}, 60000);
+
+boot();

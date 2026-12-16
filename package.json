@@ -1,0 +1,23 @@
+{
+  "name": "team-inbox",
+  "version": "1.0.0",
+  "description": "Shared WhatsApp inbox for any team (WhatsApp Business Cloud API)",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "db:up": "docker compose up -d db"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.23.1",
+    "socket.io": "^4.8.1",
+    "stripe": "^18.5.0"
+  }
+}

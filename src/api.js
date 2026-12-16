@@ -1,0 +1,1036 @@
+import crypto from 'node:crypto';
+import express from 'express';
+import { get, all, run, getSetting, setSetting, getPublicSettings, DEFAULT_SETTINGS } from './db.js';
+import {
+  DEMO_ACCOUNTS,
+  demoLoginsEnabled,
+  requireAuth,
+  requirePerm,
+  requireSuperadmin,
+  can,
+  canSeeContact,
+  ASSIGNABLE_ROLES,
+  publicRoles,
+  signToken,
+  publicUser,
+  hashPassword,
+  checkPassword,
+  createWorkspace,
+} from './auth.js';
+import { emit, disconnect } from './realtime.js';
+import * as wa from './whatsapp.js';
+import {
+  requireAccess,
+  workspaceAccess,
+  billingEnabled,
+  billingSummary,
+  createCheckout,
+  createPortal,
+  syncSeats,
+  listWorkspacesForPlatform,
+} from './billing.js';
+import { now, httpError, str, toId, templateParamCount, normalizePhone } from './util.js';
+import { getContact, serializeContact, pushContact, logEvent, sendMessage, noteRow, followupRow, contactName } from './messaging.js';
+import { scheduleNoReplyFollowups, validateBusinessHours } from './automation.js';
+import { processMessage } from './webhook.js';
+import { seedWorkspace } from './seed.js';
+import { INDUSTRIES, DEFAULT_INDUSTRY, publicIndustries } from './industries.js';
+
+const r = express.Router();
+const ah = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const appUrl = (req) => (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+
+// ---------- simple in-memory rate limiting ----------
+
+function limiter(max, windowMs) {
+  const hits = new Map();
+  return (key) => {
+    const t = now();
+    const h = hits.get(key);
+    if (!h || t - h.first > windowMs) {
+      hits.set(key, { count: 1, first: t });
+      return false;
+    }
+    h.count++;
+    return h.count > max;
+  };
+}
+const loginLimited = limiter(10, 15 * 60_000);
+const signupLimited = limiter(5, 60 * 60_000);
+
+// ---------- public ----------
+
+r.get('/config', (req, res) => {
+  res.json({
+    signupEnabled: process.env.SIGNUP_ENABLED !== 'false',
+    billingEnabled: billingEnabled(),
+    trialDays: Number(process.env.TRIAL_DAYS || 14),
+    appName: process.env.APP_NAME || 'Team Inbox',
+    industries: publicIndustries(),
+    roles: publicRoles(),
+    demoAccounts: demoLoginsEnabled() ? DEMO_ACCOUNTS : [],
+  });
+});
+
+r.post(
+  '/auth/login',
+  ah(async (req, res) => {
+    const email = str(req.body.email, 'Email', { required: true, max: 200 });
+    if (loginLimited(`${req.ip}|${email.toLowerCase()}`)) throw httpError(429, 'Too many attempts. Try again in 15 minutes.');
+    const u = await get('SELECT * FROM users WHERE lower(email) = lower(?)', email);
+    if (!u || !u.active || !(await checkPassword(String(req.body.password || ''), u.password_hash))) {
+      throw httpError(401, 'Wrong email or password');
+    }
+    res.json({ token: signToken(u), user: publicUser(u) });
+  })
+);
+
+r.post(
+  '/auth/demo',
+  ah(async (req, res) => {
+    if (!demoLoginsEnabled()) throw httpError(404, 'Demo sign-in is off');
+    const acct = DEMO_ACCOUNTS.find((a) => a.email === req.body.email);
+    if (!acct) throw httpError(400, 'Unknown demo account');
+    const u = await get('SELECT * FROM users WHERE lower(email) = lower(?)', acct.email);
+    if (!u || !u.active) throw httpError(404, 'This demo account was removed or deactivated. Restart the server to recreate it.');
+    res.json({ token: signToken(u), user: publicUser(u) });
+  })
+);
+
+r.post(
+  '/auth/signup',
+  ah(async (req, res) => {
+    if (process.env.SIGNUP_ENABLED === 'false') throw httpError(403, 'Sign-up is closed');
+    if (signupLimited(req.ip)) throw httpError(429, 'Too many sign-ups from this network. Try again later.');
+    const company = str(req.body.company, 'Company name', { required: true, max: 80 });
+    const name = str(req.body.name, 'Your name', { required: true, max: 80 });
+    const email = str(req.body.email, 'Email', { required: true, max: 200 });
+    if (!/^\S+@\S+\.\S+$/.test(email)) throw httpError(400, 'Enter a valid email');
+    const password = String(req.body.password || '');
+    if (password.length < 8) throw httpError(400, 'Password must be at least 8 characters');
+    if (await get('SELECT id FROM users WHERE lower(email) = lower(?)', email)) throw httpError(409, 'An account with this email already exists. Sign in instead.');
+    const industry = INDUSTRIES[req.body.industry] ? req.body.industry : DEFAULT_INDUSTRY;
+    const { workspace, user } = await createWorkspace({ company, name, email, password });
+    await seedWorkspace(workspace.id, industry);
+    res.json({ token: signToken(user), user: publicUser(user) });
+  })
+);
+
+r.use(requireAuth);
+
+// ---------- available without an active plan ----------
+
+const listUsers = async (ws) =>
+  (await all('SELECT id, workspace_id, name, email, role, active FROM users WHERE workspace_id = ? ORDER BY name', ws)).map(publicUser);
+const templatesList = (ws) => all('SELECT * FROM templates WHERE workspace_id = ? ORDER BY name, language', ws);
+const cannedList = (ws) => all('SELECT * FROM canned WHERE workspace_id = ? ORDER BY title', ws);
+
+async function connectionInfo(req) {
+  const w = await get('SELECT webhook_key, webhook_verify_token FROM workspaces WHERE id = ?', req.ws);
+  const account = await wa.publicAccount(req.ws);
+  const admin = can(req.user, 'settings');
+  return {
+    connected: !!account,
+    mock: !account,
+    account,
+    webhookUrl: admin ? `${appUrl(req)}/webhook/${w.webhook_key}` : null,
+    verifyToken: admin ? w.webhook_verify_token : null,
+  };
+}
+
+r.get(
+  '/bootstrap',
+  ah(async (req, res) => {
+    const w = await get('SELECT id, name, status FROM workspaces WHERE id = ?', req.ws);
+    res.json({
+      user: req.user,
+      workspace: { ...w, access: await workspaceAccess(req.ws) },
+      users: await listUsers(req.ws),
+      settings: await getPublicSettings(req.ws),
+      templates: await templatesList(req.ws),
+      canned: await cannedList(req.ws),
+      whatsapp: await connectionInfo(req),
+    });
+  })
+);
+
+r.post(
+  '/me/password',
+  ah(async (req, res) => {
+    const u = await get('SELECT * FROM users WHERE id = ?', req.user.id);
+    if (!(await checkPassword(String(req.body.current || ''), u.password_hash))) throw httpError(400, 'Current password is wrong');
+    const next = String(req.body.next || '');
+    if (next.length < 8) throw httpError(400, 'New password must be at least 8 characters');
+    await run('UPDATE users SET password_hash = ? WHERE id = ?', await hashPassword(next), u.id);
+    res.json({ ok: true });
+  })
+);
+
+r.get('/billing', requirePerm('billing'), ah(async (req, res) => res.json(await billingSummary(req.ws))));
+r.post('/billing/checkout', requirePerm('billing'), ah(async (req, res) => res.json({ url: await createCheckout(req.ws, req.user, appUrl(req)) })));
+r.post('/billing/portal', requirePerm('billing'), ah(async (req, res) => res.json({ url: await createPortal(req.ws, appUrl(req)) })));
+
+// ---------- platform operator ----------
+
+r.get('/platform/workspaces', requireSuperadmin, ah(async (req, res) => res.json(await listWorkspacesForPlatform())));
+
+r.patch(
+  '/platform/workspaces/:id',
+  requireSuperadmin,
+  ah(async (req, res) => {
+    const id = toId(req.params.id);
+    if (id === req.ws && req.body.status === 'suspended') throw httpError(400, "You can't suspend your own operator workspace");
+    if ('status' in req.body) {
+      if (!['active', 'suspended'].includes(req.body.status)) throw httpError(400, 'Unknown status');
+      await run('UPDATE workspaces SET status = ? WHERE id = ?', req.body.status, id);
+      if (req.body.status === 'suspended') disconnect({ ws: id });
+    }
+    if ('extend_trial_days' in req.body) {
+      const days = Number(req.body.extend_trial_days);
+      if (!(days > 0 && days <= 365)) throw httpError(400, 'Days must be between 1 and 365');
+      await run('UPDATE workspaces SET trial_ends_at = GREATEST(COALESCE(trial_ends_at, 0), ?) + ? WHERE id = ?', now(), days * 86400_000, id);
+    }
+    res.json(await listWorkspacesForPlatform());
+  })
+);
+
+// ---------- everything below needs an active trial or plan ----------
+
+r.use(requireAccess);
+
+// ----- WhatsApp connection -----
+
+r.get('/whatsapp', requirePerm('settings'), ah(async (req, res) => res.json(await connectionInfo(req))));
+
+r.put(
+  '/whatsapp',
+  requirePerm('settings'),
+  ah(async (req, res) => {
+    const phoneNumberId = str(req.body.phone_number_id, 'Phone number ID', { required: true, max: 40 });
+    if (!/^\d+$/.test(phoneNumberId)) throw httpError(400, 'The Phone number ID is a long number from WhatsApp → API Setup (not the phone number itself)');
+    const wabaId = str(req.body.waba_id, 'WhatsApp Business Account ID', { max: 40 });
+    if (wabaId && !/^\d+$/.test(wabaId)) throw httpError(400, 'The WhatsApp Business Account ID should only contain digits');
+    const existing = await wa.getAccount(req.ws);
+    // Secrets may be left blank when editing: keep the stored ones.
+    const token = str(req.body.access_token, 'Access token', { max: 1000 }) || existing?.token;
+    const appSecret = str(req.body.app_secret, 'App secret', { max: 200 }) || existing?.appSecret;
+    if (!token) throw httpError(400, 'Access token is required');
+    if (!appSecret) throw httpError(400, 'App secret is required: it proves incoming webhooks really come from Meta');
+    await wa.connectAccount(req.ws, { mode: 'byo', phoneNumberId, wabaId, token, appSecret });
+    const info = await connectionInfo(req);
+    emit(req.ws, 'whatsapp:update', { connected: true, mock: false, account: info.account });
+    res.json(info);
+  })
+);
+
+r.delete(
+  '/whatsapp',
+  requirePerm('settings'),
+  ah(async (req, res) => {
+    await wa.disconnectAccount(req.ws);
+    emit(req.ws, 'whatsapp:update', { connected: false, mock: true, account: null });
+    res.json(await connectionInfo(req));
+  })
+);
+
+// ----- team -----
+
+r.get('/users', ah(async (req, res) => res.json(await listUsers(req.ws))));
+
+r.post(
+  '/users',
+  requirePerm('team'),
+  ah(async (req, res) => {
+    const name = str(req.body.name, 'Name', { required: true, max: 80 });
+    const email = str(req.body.email, 'Email', { required: true, max: 200 });
+    if (!/^\S+@\S+\.\S+$/.test(email)) throw httpError(400, 'Enter a valid email');
+    const password = String(req.body.password || '');
+    if (password.length < 8) throw httpError(400, 'Password must be at least 8 characters');
+    const role = ASSIGNABLE_ROLES.includes(req.body.role) ? req.body.role : 'agent';
+    if (await get('SELECT id FROM users WHERE lower(email) = lower(?)', email)) throw httpError(409, 'This email is already used by another account');
+    await run(
+      'INSERT INTO users (workspace_id, name, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      req.ws,
+      name,
+      email,
+      await hashPassword(password),
+      role,
+      now()
+    );
+    await syncSeats(req.ws);
+    const list = await listUsers(req.ws);
+    emit(req.ws, 'users:update', list);
+    res.json(list);
+  })
+);
+
+r.patch(
+  '/users/:id',
+  requirePerm('team'),
+  ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const u = await get('SELECT * FROM users WHERE workspace_id = ? AND id = ?', req.ws, id);
+    if (!u) throw httpError(404, 'User not found');
+    const b = req.body;
+    if (u.role === 'owner' && (('role' in b && b.role !== 'owner') || b.active === false)) {
+      throw httpError(400, "The workspace owner can't be demoted or deactivated");
+    }
+    if ('role' in b && u.role !== 'owner' && !ASSIGNABLE_ROLES.includes(b.role)) throw httpError(400, 'Unknown role');
+    const role = u.role === 'owner' ? 'owner' : 'role' in b ? b.role : u.role;
+    if (id === req.user.id && role !== u.role) throw httpError(400, "You can't change your own role");
+    const active = 'active' in b ? !!b.active : u.active;
+    if (id === req.user.id && !active) throw httpError(400, "You can't deactivate yourself");
+    const name = 'name' in b ? str(b.name, 'Name', { required: true, max: 80 }) : u.name;
+    await run('UPDATE users SET name = ?, role = ?, active = ? WHERE id = ?', name, role, active, id);
+    if (b.password) {
+      if (String(b.password).length < 8) throw httpError(400, 'Password must be at least 8 characters');
+      await run('UPDATE users SET password_hash = ? WHERE id = ?', await hashPassword(String(b.password)), id);
+    }
+    if (u.active && !active) {
+      // Hand their open conversations back to the team.
+      const open = await all(
+        "UPDATE contacts SET assigned_to = NULL WHERE workspace_id = ? AND assigned_to = ? AND status = 'open' RETURNING id",
+        req.ws,
+        id
+      );
+      for (const c of open) {
+        await logEvent(req.ws, c.id, req.user.id, 'assigned', `Unassigned: ${u.name} was deactivated`);
+        await pushContact(req.ws, c.id);
+      }
+      disconnect({ ws: req.ws, userId: id });
+    }
+    // New role: reconnect so live updates follow the new permissions.
+    if (active && role !== u.role) disconnect({ ws: req.ws, userId: id });
+    if (u.active !== active) await syncSeats(req.ws);
+    const list = await listUsers(req.ws);
+    emit(req.ws, 'users:update', list);
+    res.json(list);
+  })
+);
+
+// ----- conversations -----
+
+r.get(
+  '/contacts',
+  ah(async (req, res) => {
+    const { filter = 'open', stage, tag, q } = req.query;
+    const where = ['c.workspace_id = ?'];
+    const p = [req.ws];
+    const limited = !can(req.user, 'inbox.all');
+    if (limited) {
+      where.push('(c.assigned_to IS NULL OR c.assigned_to = ?)');
+      p.push(req.user.id);
+    }
+    if (filter === 'open') where.push("c.status = 'open'");
+    else if (filter === 'mine') {
+      where.push("c.status = 'open' AND c.assigned_to = ?");
+      p.push(req.user.id);
+    } else if (filter === 'unassigned') where.push("c.status = 'open' AND c.assigned_to IS NULL");
+    else if (filter === 'closed') where.push("c.status = 'closed'");
+    if (stage) {
+      where.push('c.stage = ?');
+      p.push(String(stage));
+    }
+    if (tag) {
+      where.push('c.tags @> ?::jsonb');
+      p.push(JSON.stringify([String(tag)]));
+    }
+    const term = String(q || '').trim();
+    if (term) {
+      const like = `%${term.replace(/[\\%_]/g, (m) => '\\' + m)}%`;
+      const ors = [
+        'c.name ILIKE ?',
+        'c.profile_name ILIKE ?',
+        'EXISTS (SELECT 1 FROM messages m WHERE m.contact_id = c.id AND m.body ILIKE ?)',
+        'EXISTS (SELECT 1 FROM notes n WHERE n.contact_id = c.id AND n.body ILIKE ?)',
+      ];
+      p.push(like, like, like, like);
+      const digits = normalizePhone(term);
+      if (digits.length >= 3) {
+        ors.push('c.wa_id LIKE ?');
+        p.push(`%${digits}%`);
+      }
+      where.push(`(${ors.join(' OR ')})`);
+    }
+    const rows = await all(
+      `SELECT c.*, u.name AS assignee_name FROM contacts c LEFT JOIN users u ON u.id = c.assigned_to
+       WHERE ${where.join(' AND ')}
+       ORDER BY COALESCE(c.last_message_at, c.created_at) DESC LIMIT 300`,
+      ...p
+    );
+    const counts = await get(
+      `SELECT COUNT(*) FILTER (WHERE status = 'open') AS open,
+              COUNT(*) FILTER (WHERE status = 'open' AND assigned_to = ?) AS mine,
+              COUNT(*) FILTER (WHERE status = 'open' AND assigned_to IS NULL) AS unassigned,
+              COUNT(*) FILTER (WHERE status = 'closed') AS closed,
+              COUNT(*) AS "all"
+       FROM contacts WHERE workspace_id = ?${limited ? ' AND (assigned_to IS NULL OR assigned_to = ?)' : ''}`,
+      req.user.id,
+      req.ws,
+      ...(limited ? [req.user.id] : [])
+    );
+    res.json({ contacts: rows.map(serializeContact), counts });
+  })
+);
+
+async function findTemplate(ws, templateId) {
+  const t = await get('SELECT * FROM templates WHERE workspace_id = ? AND id = ?', ws, toId(templateId, 'template'));
+  if (!t) throw httpError(400, 'Template not found');
+  return t;
+}
+
+function templateParams(t, params) {
+  const n = templateParamCount(t.body);
+  const list = Array.isArray(params) ? params.map((v) => String(v ?? '').trim()) : [];
+  if (list.length < n || list.slice(0, n).some((v) => !v)) throw httpError(400, `Fill in all ${n} template variable(s)`);
+  if (list.some((v) => v.length > 1000)) throw httpError(400, 'A template variable is too long');
+  return list.slice(0, n);
+}
+
+/** The conversation, if it exists in this workspace and this user's role lets them see it. */
+async function requireContact(req, id) {
+  const c = await getContact(req.ws, id);
+  if (!c || !canSeeContact(req.user, c)) throw httpError(404, 'Conversation not found');
+  return c;
+}
+
+/** After a team member writes: clear unread, claim unassigned chats, queue "no reply" nudges. */
+async function afterAgentSend(ws, contactId, user) {
+  const c = await getContact(ws, contactId);
+  await run('UPDATE contacts SET unread = 0 WHERE id = ?', contactId);
+  if (!c.assigned_to) {
+    await run('UPDATE contacts SET assigned_to = ? WHERE id = ?', user.id, contactId);
+    await logEvent(ws, contactId, user.id, 'assigned', `Assigned to ${user.name} (replied first)`);
+  }
+  await scheduleNoReplyFollowups(ws, contactId);
+  await pushContact(ws, contactId);
+}
+
+// Start a conversation: business-initiated chats must open with an approved template.
+r.post(
+  '/contacts',
+  requirePerm('inbox.reply'),
+  ah(async (req, res) => {
+    const waId = normalizePhone(req.body.phone);
+    if (waId.length < 8 || waId.length > 15) throw httpError(400, 'Enter the full phone number with country code, e.g. 447700900123');
+    const existing = await get('SELECT * FROM contacts WHERE workspace_id = ? AND wa_id = ?', req.ws, waId);
+    if (existing && !canSeeContact(req.user, existing)) {
+      throw httpError(403, 'This number is already in a conversation assigned to someone else');
+    }
+    const name = str(req.body.name, 'Name', { max: 120 });
+    const t = await findTemplate(req.ws, req.body.template_id);
+    const params = templateParams(t, req.body.params);
+    const stages = await getSetting(req.ws, 'stages');
+
+    const c = await get(
+      `INSERT INTO contacts (workspace_id, wa_id, name, stage, assigned_to, created_at) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (workspace_id, wa_id) DO UPDATE SET name = COALESCE(contacts.name, EXCLUDED.name)
+       RETURNING *, (xmax = 0) AS inserted`,
+      req.ws,
+      waId,
+      name,
+      stages[0] || 'New',
+      req.user.id,
+      now()
+    );
+    if (c.inserted) await logEvent(req.ws, c.id, req.user.id, 'created', `Conversation started by ${req.user.name}`);
+    else if (c.status === 'closed') {
+      await run("UPDATE contacts SET status = 'open' WHERE id = ?", c.id);
+      await logEvent(req.ws, c.id, req.user.id, 'reopened', 'Conversation reopened');
+    }
+    const msg = await sendMessage(req.ws, { contactId: c.id, kind: 'template', template: t, params, userId: req.user.id });
+    if (msg.status !== 'failed') await afterAgentSend(req.ws, c.id, req.user);
+    else await pushContact(req.ws, c.id);
+    res.json({ contact: await getContact(req.ws, c.id), message: msg });
+  })
+);
+
+r.get(
+  '/contacts/:id',
+  ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const contact = await requireContact(req, id);
+    const messages = await all(
+      `SELECT * FROM (
+         SELECT m.*, u.name AS user_name FROM messages m LEFT JOIN users u ON u.id = m.user_id
+         WHERE m.workspace_id = ? AND m.contact_id = ? ORDER BY m.created_at DESC, m.id DESC LIMIT 1000
+       ) x ORDER BY created_at, id`,
+      req.ws,
+      id
+    );
+    const notes = await all(
+      'SELECT n.*, u.name AS user_name FROM notes n LEFT JOIN users u ON u.id = n.user_id WHERE n.workspace_id = ? AND n.contact_id = ? ORDER BY n.created_at',
+      req.ws,
+      id
+    );
+    const events = await all(
+      'SELECT e.*, u.name AS user_name FROM events e LEFT JOIN users u ON u.id = e.user_id WHERE e.workspace_id = ? AND e.contact_id = ? ORDER BY e.created_at',
+      req.ws,
+      id
+    );
+    const followups = [];
+    for (const f of await all('SELECT id FROM followups WHERE workspace_id = ? AND contact_id = ? ORDER BY send_at DESC LIMIT 50', req.ws, id)) {
+      followups.push(await followupRow(req.ws, f.id));
+    }
+    res.json({ contact, messages, notes, events, followups });
+  })
+);
+
+r.patch(
+  '/contacts/:id',
+  requirePerm('inbox.reply'),
+  ah(async (req, res) => {
+    const ws = req.ws;
+    const id = toId(req.params.id);
+    const c = await requireContact(req, id);
+    const b = req.body;
+    const uid = req.user.id;
+
+    if ('name' in b) {
+      const name = str(b.name, 'Name', { max: 120 });
+      if (name !== c.name) {
+        await run('UPDATE contacts SET name = ? WHERE id = ?', name, id);
+        await logEvent(ws, id, uid, 'renamed', `Renamed to ${name || contactName({ ...c, name: null })}`);
+      }
+    }
+    if ('stage' in b) {
+      if (!(await getSetting(ws, 'stages')).includes(b.stage)) throw httpError(400, 'Unknown stage');
+      if (b.stage !== c.stage) {
+        await run('UPDATE contacts SET stage = ? WHERE id = ?', b.stage, id);
+        await logEvent(ws, id, uid, 'stage', `Stage: ${c.stage} → ${b.stage}`);
+      }
+    }
+    if ('assigned_to' in b) {
+      const to = b.assigned_to == null || b.assigned_to === '' ? null : toId(b.assigned_to, 'user');
+      let user = null;
+      if (to) {
+        user = await get('SELECT id, name, active FROM users WHERE workspace_id = ? AND id = ?', ws, to);
+        if (!user?.active) throw httpError(400, 'That user is not an active member of this workspace');
+      }
+      if (to !== c.assigned_to && !can(req.user, 'inbox.assign') && to !== null && to !== uid) {
+        throw httpError(403, 'You can only take conversations yourself or release your own');
+      }
+      if (to !== c.assigned_to) {
+        await run('UPDATE contacts SET assigned_to = ? WHERE id = ?', to, id);
+        await logEvent(ws, id, uid, 'assigned', to ? `Assigned to ${user.name}` : 'Unassigned');
+      }
+    }
+    if ('tags' in b) {
+      if (!Array.isArray(b.tags)) throw httpError(400, 'Tags must be a list');
+      const tags = [...new Set(b.tags.map((t) => String(t).trim().slice(0, 40)).filter(Boolean))].slice(0, 20);
+      const added = tags.filter((t) => !c.tags.includes(t));
+      const removed = c.tags.filter((t) => !tags.includes(t));
+      if (added.length || removed.length) {
+        await run('UPDATE contacts SET tags = ?::jsonb WHERE id = ?', JSON.stringify(tags), id);
+        const parts = [added.length && `added ${added.join(', ')}`, removed.length && `removed ${removed.join(', ')}`].filter(Boolean);
+        await logEvent(ws, id, uid, 'tags', `Tags ${parts.join('; ')}`);
+      }
+    }
+    if ('status' in b) {
+      if (!['open', 'closed'].includes(b.status)) throw httpError(400, 'Unknown status');
+      if (b.status !== c.status) {
+        await run(
+          `UPDATE contacts SET status = ?, unread = CASE WHEN ? = 'closed' THEN 0 ELSE unread END WHERE id = ?`,
+          b.status,
+          b.status,
+          id
+        );
+        await logEvent(ws, id, uid, b.status, b.status === 'closed' ? 'Conversation closed' : 'Conversation reopened');
+      }
+    }
+    res.json(await pushContact(ws, id));
+  })
+);
+
+r.delete(
+  '/contacts/:id',
+  requirePerm('contacts.delete'),
+  ah(async (req, res) => {
+    const id = toId(req.params.id);
+    await run('DELETE FROM contacts WHERE workspace_id = ? AND id = ?', req.ws, id);
+    emit(req.ws, 'contact:delete', { id });
+    res.json({ ok: true });
+  })
+);
+
+r.post(
+  '/contacts/:id/read',
+  requirePerm('inbox.reply'), // also sends a read receipt to the contact, so viewers can't
+  ah(async (req, res) => {
+    const id = toId(req.params.id);
+    await requireContact(req, id);
+    await run('UPDATE contacts SET unread = 0 WHERE workspace_id = ? AND id = ?', req.ws, id);
+    await pushContact(req.ws, id);
+    const last = await get(
+      "SELECT wa_message_id FROM messages WHERE workspace_id = ? AND contact_id = ? AND direction = 'in' ORDER BY created_at DESC, id DESC LIMIT 1",
+      req.ws,
+      id
+    );
+    const acct = await wa.getAccount(req.ws);
+    wa.markRead(acct, last?.wa_message_id).catch((e) => console.warn('[whatsapp] mark read failed:', e.message));
+    res.json({ ok: true });
+  })
+);
+
+r.post(
+  '/contacts/:id/messages',
+  requirePerm('inbox.reply'),
+  ah(async (req, res) => {
+    const id = toId(req.params.id);
+    await requireContact(req, id);
+    let msg;
+    if (req.body.kind === 'template') {
+      const t = await findTemplate(req.ws, req.body.template_id);
+      msg = await sendMessage(req.ws, { contactId: id, kind: 'template', template: t, params: templateParams(t, req.body.params), userId: req.user.id });
+    } else {
+      const text = str(req.body.text, 'Message', { required: true, max: 4096 });
+      msg = await sendMessage(req.ws, { contactId: id, text, userId: req.user.id });
+    }
+    if (msg.status !== 'failed') await afterAgentSend(req.ws, id, req.user);
+    res.json(msg);
+  })
+);
+
+r.post(
+  '/contacts/:id/notes',
+  requirePerm('inbox.reply'),
+  ah(async (req, res) => {
+    const id = toId(req.params.id);
+    await requireContact(req, id);
+    const body = str(req.body.body, 'Note', { required: true, max: 4000 });
+    const { id: noteId } = await get(
+      'INSERT INTO notes (workspace_id, contact_id, user_id, body, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id',
+      req.ws,
+      id,
+      req.user.id,
+      body,
+      now()
+    );
+    const note = await noteRow(req.ws, noteId);
+    emit(req.ws, 'note:new', note);
+    res.json(note);
+  })
+);
+
+r.post(
+  '/contacts/:id/followups',
+  requirePerm('inbox.reply'),
+  ah(async (req, res) => {
+    const id = toId(req.params.id);
+    await requireContact(req, id);
+    const sendAt = typeof req.body.send_at === 'number' ? req.body.send_at : Date.parse(req.body.send_at);
+    if (!Number.isFinite(sendAt) || sendAt < now() - 60_000) throw httpError(400, 'Pick a time in the future');
+    if (sendAt > now() + 180 * 86400_000) throw httpError(400, 'Follow-ups can be scheduled up to 180 days ahead');
+    const kind = req.body.kind === 'template' ? 'template' : 'text';
+    let body = null;
+    let templateId = null;
+    let params = [];
+    if (kind === 'template') {
+      const t = await findTemplate(req.ws, req.body.template_id);
+      templateId = t.id;
+      params = templateParams(t, req.body.params);
+    } else {
+      body = str(req.body.body, 'Message', { required: true, max: 4096 });
+    }
+    const { id: fid } = await get(
+      `INSERT INTO followups (workspace_id, contact_id, created_by, send_at, kind, body, template_id, template_params, cancel_on_reply, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?) RETURNING id`,
+      req.ws,
+      id,
+      req.user.id,
+      sendAt,
+      kind,
+      body,
+      templateId,
+      JSON.stringify(params),
+      req.body.cancel_on_reply !== false,
+      now()
+    );
+    await logEvent(req.ws, id, req.user.id, 'followup_scheduled', 'Follow-up scheduled');
+    const f = await followupRow(req.ws, fid);
+    emit(req.ws, 'followup:update', f);
+    res.json(f);
+  })
+);
+
+r.delete(
+  '/followups/:id',
+  requirePerm('inbox.reply'),
+  ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const f = await get('SELECT * FROM followups WHERE workspace_id = ? AND id = ?', req.ws, id);
+    if (!f) throw httpError(404, 'Follow-up not found');
+    await requireContact(req, f.contact_id);
+    if (f.status !== 'pending') throw httpError(409, 'Only pending follow-ups can be cancelled');
+    await run("UPDATE followups SET status = 'cancelled', error = ? WHERE id = ?", `Cancelled by ${req.user.name}`, id);
+    await logEvent(req.ws, f.contact_id, req.user.id, 'followup_cancelled', 'Follow-up cancelled');
+    const row = await followupRow(req.ws, id);
+    emit(req.ws, 'followup:update', row);
+    res.json(row);
+  })
+);
+
+r.get(
+  '/contacts/:id/export',
+  requirePerm('export'),
+  ah(async (req, res) => {
+    const ws = req.ws;
+    const id = toId(req.params.id);
+    const c = await requireContact(req, id);
+    const fmt = (t) => new Date(t).toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+    const msgs = await all('SELECT m.*, u.name AS user_name FROM messages m LEFT JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ? AND m.contact_id = ?', ws, id);
+    const notes = await all('SELECT n.*, u.name AS user_name FROM notes n LEFT JOIN users u ON u.id = n.user_id WHERE n.workspace_id = ? AND n.contact_id = ?', ws, id);
+    const events = await all('SELECT e.*, u.name AS user_name FROM events e LEFT JOIN users u ON u.id = e.user_id WHERE e.workspace_id = ? AND e.contact_id = ?', ws, id);
+    const items = [
+      ...msgs.map((m) => ({
+        t: m.created_at,
+        line:
+          m.direction === 'in'
+            ? `Contact: ${m.body || `[${m.type}]`}`
+            : `${m.sender_type === 'automation' ? 'Automation' : m.user_name || 'Team'}${m.template_name ? ` (template ${m.template_name})` : ''}: ${m.body}${m.status === 'failed' ? `  [NOT DELIVERED: ${m.error}]` : ''}`,
+      })),
+      ...notes.map((n) => ({ t: n.created_at, line: `NOTE by ${n.user_name || 'unknown'}: ${n.body}` })),
+      ...events.map((e) => ({ t: e.created_at, line: `-- ${e.detail}${e.user_name ? ` (${e.user_name})` : ''} --` })),
+    ].sort((a, b) => a.t - b.t);
+    const text = [
+      `Conversation with ${contactName(c)} (+${c.wa_id})`,
+      `Stage: ${c.stage} | Tags: ${c.tags.join(', ') || '-'} | Assigned: ${c.assignee_name || '-'}`,
+      `Exported ${fmt(now())}`,
+      '',
+      ...items.map((i) => `[${fmt(i.t)}] ${i.line}`),
+    ].join('\n');
+    res.set('Content-Type', 'text/plain; charset=utf-8');
+    res.set('Content-Disposition', `attachment; filename="conversation-${c.wa_id}.txt"`);
+    res.send(text);
+  })
+);
+
+// Media proxy: the browser fetches with its token, we fetch from Meta with the workspace's token.
+const SAFE_MIME = /^(image|audio|video)\/|^application\/pdf$/;
+r.get(
+  '/media/:mediaId',
+  ah(async (req, res) => {
+    const mediaId = String(req.params.mediaId);
+    const owner = await get('SELECT contact_id FROM messages WHERE workspace_id = ? AND media_id = ?', req.ws, mediaId);
+    if (!owner) throw httpError(404, 'File not found');
+    await requireContact(req, owner.contact_id);
+    const { mime, buffer } = await wa.downloadMedia(await wa.getAccount(req.ws), mediaId);
+    res.set('Content-Type', SAFE_MIME.test(mime) ? mime : 'application/octet-stream');
+    res.set('Cache-Control', 'private, max-age=3600');
+    res.send(buffer);
+  })
+);
+
+// ----- settings & automation -----
+
+r.get('/settings', ah(async (req, res) => res.json(await getPublicSettings(req.ws))));
+
+r.put(
+  '/settings',
+  requirePerm('settings'),
+  ah(async (req, res) => {
+    const b = req.body || {};
+    for (const key of Object.keys(b)) {
+      if (!(key in DEFAULT_SETTINGS)) continue;
+      let v = b[key];
+      switch (key) {
+        case 'company_name':
+          v = str(v, 'Company name', { required: true, max: 80 });
+          break;
+        case 'welcome_text':
+        case 'after_hours_text':
+          v = str(v, 'Message', { max: 4096 }) || '';
+          break;
+        case 'welcome_enabled':
+        case 'after_hours_enabled':
+          v = !!v;
+          break;
+        case 'auto_assign':
+          if (!['off', 'round_robin', 'least_busy'].includes(v)) throw httpError(400, 'Unknown assignment mode');
+          break;
+        case 'stages':
+          if (!Array.isArray(v)) throw httpError(400, 'Stages must be a list');
+          v = [...new Set(v.map((s) => String(s).trim().slice(0, 40)).filter(Boolean))];
+          if (!v.length) throw httpError(400, 'Keep at least one stage');
+          break;
+        case 'business_hours':
+          v = validateBusinessHours(v);
+          break;
+      }
+      await setSetting(req.ws, key, v);
+    }
+    if (b.company_name) await run('UPDATE workspaces SET name = ? WHERE id = ?', str(b.company_name, 'Company name', { max: 80 }), req.ws);
+    const s = await getPublicSettings(req.ws);
+    emit(req.ws, 'settings:update', s);
+    res.json(s);
+  })
+);
+
+async function ruleInput(ws, b) {
+  const kind = b.kind === 'no_reply' ? 'no_reply' : 'keyword';
+  const out = {
+    kind,
+    name: str(b.name, 'Name', { required: true, max: 80 }),
+    active: b.active !== false,
+    keywords: kind === 'keyword' ? str(b.keywords, 'Keywords', { required: true, max: 500 }) : null,
+    match_type: b.match_type === 'exact' ? 'exact' : 'contains',
+    reply_text: str(b.reply_text, 'Reply', { max: 4096 }),
+    template_id: null,
+    template_params: '[]',
+    set_stage: kind === 'keyword' ? str(b.set_stage, 'Stage', { max: 40 }) : null,
+    add_tag: kind === 'keyword' ? str(b.add_tag, 'Tag', { max: 40 }) : null,
+    delay_hours: null,
+  };
+  if (out.set_stage && !(await getSetting(ws, 'stages')).includes(out.set_stage)) throw httpError(400, 'Unknown stage');
+  if (kind === 'no_reply') {
+    out.delay_hours = Number(b.delay_hours);
+    if (!(out.delay_hours > 0 && out.delay_hours <= 720)) throw httpError(400, 'Delay must be between 0 and 720 hours');
+    if (b.template_id) {
+      out.template_id = (await findTemplate(ws, b.template_id)).id;
+      out.template_params = JSON.stringify(Array.isArray(b.template_params) ? b.template_params.map((p) => String(p).trim()) : []);
+    }
+    if (!out.reply_text && !out.template_id) throw httpError(400, 'Choose a template or write a message');
+  } else if (!out.reply_text && !out.set_stage && !out.add_tag) {
+    throw httpError(400, 'Add at least one action: a reply, a stage or a tag');
+  }
+  return out;
+}
+
+const rulesList = (ws) =>
+  all(
+    'SELECT r.*, t.name AS template_name FROM rules r LEFT JOIN templates t ON t.id = r.template_id WHERE r.workspace_id = ? ORDER BY r.kind, r.id',
+    ws
+  );
+
+r.get('/rules', requirePerm('automations'), ah(async (req, res) => res.json(await rulesList(req.ws))));
+
+r.post(
+  '/rules',
+  requirePerm('automations'),
+  ah(async (req, res) => {
+    const v = await ruleInput(req.ws, req.body);
+    await run(
+      `INSERT INTO rules (workspace_id, name, kind, active, keywords, match_type, reply_text, template_id, template_params, set_stage, add_tag, delay_hours, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?)`,
+      req.ws, v.name, v.kind, v.active, v.keywords, v.match_type, v.reply_text, v.template_id, v.template_params, v.set_stage, v.add_tag, v.delay_hours, now()
+    );
+    res.json(await rulesList(req.ws));
+  })
+);
+
+r.put(
+  '/rules/:id',
+  requirePerm('automations'),
+  ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const v = await ruleInput(req.ws, req.body);
+    await run(
+      `UPDATE rules SET name = ?, kind = ?, active = ?, keywords = ?, match_type = ?, reply_text = ?, template_id = ?,
+         template_params = ?::jsonb, set_stage = ?, add_tag = ?, delay_hours = ? WHERE workspace_id = ? AND id = ?`,
+      v.name, v.kind, v.active, v.keywords, v.match_type, v.reply_text, v.template_id, v.template_params, v.set_stage, v.add_tag, v.delay_hours, req.ws, id
+    );
+    res.json(await rulesList(req.ws));
+  })
+);
+
+r.delete(
+  '/rules/:id',
+  requirePerm('automations'),
+  ah(async (req, res) => {
+    const id = toId(req.params.id);
+    await run("UPDATE followups SET status = 'cancelled', error = 'Rule deleted' WHERE workspace_id = ? AND rule_id = ? AND status = 'pending'", req.ws, id);
+    await run('DELETE FROM rules WHERE workspace_id = ? AND id = ?', req.ws, id);
+    res.json(await rulesList(req.ws));
+  })
+);
+
+// ----- templates -----
+
+function templateInput(b) {
+  const name = str(b.name, 'Template name', { required: true, max: 512 });
+  if (!/^[a-z0-9_]+$/.test(name)) throw httpError(400, 'Template names use lowercase letters, numbers and underscores, exactly as approved in Meta');
+  const language = str(b.language, 'Language', { max: 10 }) || 'en_US';
+  if (!/^[a-zA-Z]{2,3}(_[a-zA-Z]{2,4})?$/.test(language)) throw httpError(400, 'Language code looks wrong (e.g. en_US, en, ar, es_MX)');
+  return { name, language, category: str(b.category, 'Category', { max: 40 }), body: str(b.body, 'Template text', { required: true, max: 1024 }) };
+}
+
+async function pushTemplates(ws) {
+  const list = await templatesList(ws);
+  emit(ws, 'templates:update', list);
+  return list;
+}
+
+r.get('/templates', ah(async (req, res) => res.json(await templatesList(req.ws))));
+
+r.post(
+  '/templates',
+  requirePerm('templates'),
+  ah(async (req, res) => {
+    const t = templateInput(req.body);
+    const ins = await run(
+      `INSERT INTO templates (workspace_id, name, language, category, body, created_at) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (workspace_id, name, language) DO NOTHING`,
+      req.ws, t.name, t.language, t.category, t.body, now()
+    );
+    if (!ins.changes) throw httpError(409, 'This template already exists');
+    res.json(await pushTemplates(req.ws));
+  })
+);
+
+r.put(
+  '/templates/:id',
+  requirePerm('templates'),
+  ah(async (req, res) => {
+    const t = templateInput(req.body);
+    await run(
+      'UPDATE templates SET name = ?, language = ?, category = ?, body = ? WHERE workspace_id = ? AND id = ?',
+      t.name, t.language, t.category, t.body, req.ws, toId(req.params.id)
+    );
+    res.json(await pushTemplates(req.ws));
+  })
+);
+
+r.delete(
+  '/templates/:id',
+  requirePerm('templates'),
+  ah(async (req, res) => {
+    await run('DELETE FROM templates WHERE workspace_id = ? AND id = ?', req.ws, toId(req.params.id));
+    res.json(await pushTemplates(req.ws));
+  })
+);
+
+r.post(
+  '/templates/sync',
+  requirePerm('templates'),
+  ah(async (req, res) => {
+    const acct = await wa.getAccount(req.ws);
+    if (!acct) throw httpError(400, 'Connect your WhatsApp number first');
+    const remote = await wa.listTemplates(acct);
+    let imported = 0;
+    let skipped = 0;
+    for (const t of remote) {
+      const body = t.components?.find((c) => c.type === 'BODY')?.text;
+      if (t.status !== 'APPROVED' || !body) {
+        skipped++;
+        continue;
+      }
+      await run(
+        `INSERT INTO templates (workspace_id, name, language, category, body, created_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (workspace_id, name, language) DO UPDATE SET body = EXCLUDED.body, category = EXCLUDED.category`,
+        req.ws, t.name, t.language, t.category?.toLowerCase() || null, body, now()
+      );
+      imported++;
+    }
+    res.json({ imported, skipped, templates: await pushTemplates(req.ws) });
+  })
+);
+
+// ----- quick replies (any team member) -----
+
+async function pushCanned(ws) {
+  const list = await cannedList(ws);
+  emit(ws, 'canned:update', list);
+  return list;
+}
+
+r.post(
+  '/canned',
+  requirePerm('canned'),
+  ah(async (req, res) => {
+    const title = str(req.body.title, 'Title', { required: true, max: 80 });
+    const body = str(req.body.body, 'Text', { required: true, max: 4096 });
+    await run('INSERT INTO canned (workspace_id, title, body, created_at) VALUES (?, ?, ?, ?)', req.ws, title, body, now());
+    res.json(await pushCanned(req.ws));
+  })
+);
+
+r.put(
+  '/canned/:id',
+  requirePerm('canned'),
+  ah(async (req, res) => {
+    const title = str(req.body.title, 'Title', { required: true, max: 80 });
+    const body = str(req.body.body, 'Text', { required: true, max: 4096 });
+    await run('UPDATE canned SET title = ?, body = ? WHERE workspace_id = ? AND id = ?', title, body, req.ws, toId(req.params.id));
+    res.json(await pushCanned(req.ws));
+  })
+);
+
+r.delete(
+  '/canned/:id',
+  requirePerm('canned'),
+  ah(async (req, res) => {
+    await run('DELETE FROM canned WHERE workspace_id = ? AND id = ?', req.ws, toId(req.params.id));
+    res.json(await pushCanned(req.ws));
+  })
+);
+
+// ----- reporting -----
+
+r.get(
+  '/stats',
+  requirePerm('reports'),
+  ah(async (req, res) => {
+    const ws = req.ws;
+    const week = now() - 7 * 86400_000;
+    const day = now() - 86400_000;
+    const totals = await get(
+      `SELECT COUNT(*) FILTER (WHERE status = 'open') AS open,
+              COUNT(*) FILTER (WHERE status = 'open' AND assigned_to IS NULL) AS unassigned,
+              COUNT(*) FILTER (WHERE status = 'open' AND unread > 0) AS awaiting_reply,
+              COUNT(*) FILTER (WHERE created_at >= ?) AS new_7d,
+              COUNT(*) AS total
+       FROM contacts WHERE workspace_id = ?`,
+      week,
+      ws
+    );
+    const traffic = await get(
+      `SELECT COUNT(*) FILTER (WHERE direction = 'in') AS received_24h,
+              COUNT(*) FILTER (WHERE direction = 'out' AND sender_type = 'user') AS sent_24h,
+              COUNT(*) FILTER (WHERE direction = 'out' AND sender_type = 'automation') AS automated_24h,
+              COUNT(*) FILTER (WHERE status = 'failed') AS failed_24h
+       FROM messages WHERE workspace_id = ? AND created_at >= ?`,
+      ws,
+      day
+    );
+    const firstResponse = await get(
+      `SELECT AVG(fr - fi)::float8 AS avg_ms, COUNT(*) AS n FROM (
+         SELECT x.fi, (SELECT MIN(m2.created_at) FROM messages m2
+                       WHERE m2.contact_id = x.id AND m2.sender_type = 'user' AND m2.created_at >= x.fi) AS fr
+         FROM (SELECT c.id, (SELECT MIN(created_at) FROM messages WHERE contact_id = c.id AND direction = 'in') AS fi
+               FROM contacts c WHERE c.workspace_id = ? AND c.created_at >= ?) x
+       ) y WHERE fi IS NOT NULL AND fr IS NOT NULL`,
+      ws,
+      week
+    );
+    const team = await all(
+      `SELECT u.id, u.name, u.role, u.active,
+         (SELECT COUNT(*) FROM contacts c WHERE c.assigned_to = u.id AND c.status = 'open') AS open_chats,
+         (SELECT COUNT(*) FROM contacts c WHERE c.assigned_to = u.id AND c.status = 'open' AND c.unread > 0) AS awaiting_reply,
+         (SELECT COUNT(*) FROM messages m WHERE m.user_id = u.id AND m.sender_type = 'user' AND m.created_at >= ?) AS sent_7d
+       FROM users u WHERE u.workspace_id = ? ORDER BY u.active DESC, u.name`,
+      week,
+      ws
+    );
+    const stages = await all('SELECT stage, COUNT(*) AS n FROM contacts WHERE workspace_id = ? GROUP BY stage', ws);
+    const pendingFollowups = (await get("SELECT COUNT(*) AS n FROM followups WHERE workspace_id = ? AND status = 'pending'", ws)).n;
+    res.json({ totals, traffic, firstResponse, team, stages, pendingFollowups });
+  })
+);
+
+// ----- demo mode: try the inbox before connecting a number -----
+
+r.post(
+  '/dev/simulate',
+  requirePerm('inbox.reply'),
+  ah(async (req, res) => {
+    if (await wa.getAccount(req.ws)) throw httpError(403, 'Simulation is only available before a WhatsApp number is connected');
+    const waId = normalizePhone(req.body.phone);
+    if (waId.length < 8 || waId.length > 15) throw httpError(400, 'Enter a phone number with country code');
+    const text = str(req.body.text, 'Message', { required: true, max: 4096 });
+    const msg = { id: `sim.${crypto.randomUUID()}`, from: waId, timestamp: String(Math.floor(now() / 1000)), type: 'text', text: { body: text } };
+    const result = await processMessage(req.ws, waId, str(req.body.name, 'Name', { max: 120 }), msg);
+    res.json({ ok: true, contactId: result?.contact.id });
+  })
+);
+
+export default r;
