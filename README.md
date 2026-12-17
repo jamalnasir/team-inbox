@@ -43,6 +43,7 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
 - **Bulk actions.** Select several conversations and assign, tag, close or reopen them together.
 - **Snooze.** Hide a conversation until later today, tomorrow, next Monday or a time you pick. It comes back by itself then, or sooner if the contact writes.
 - **No limits on history.** The conversation list and long chats load more as you scroll.
+- **Light and dark theme.** Follows the device setting; each person can switch it under Account.
 - **Search** across names, phone numbers, message text and internal notes, plus filters by pipeline stage and tag.
 - **Media both ways.** Images, documents, voice notes and video from contacts are shown in the chat. The team can send images, videos, audio files and documents with the **Attach** button, by pasting, or by dropping a file on the conversation.
 
@@ -709,7 +710,7 @@ src/
   api.js           REST API used by the web app
   industries.js    industry starter packs (stages, texts, quick replies, rules)
   seed.js          starter content for new workspaces
-public/            web app (plain HTML/CSS/JS, no build step)
+public/            web app (plain HTML/CSS/JS, no build step); colors are variables at the top of styles.css, with a dark set beside them
 docs/screenshots/  screenshots used in this README
 Dockerfile
 docker-compose.yml

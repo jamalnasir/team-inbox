@@ -2461,7 +2461,43 @@ function openSimulator(contact) {
   });
 }
 
+/** 'system', 'light' or 'dark'. The choice is kept on this device. */
+const currentTheme = () => document.documentElement.getAttribute('data-theme') || 'system';
+function setTheme(theme) {
+  if (theme === 'system') {
+    localStorage.removeItem('hi_theme');
+    document.documentElement.removeAttribute('data-theme');
+  } else {
+    localStorage.setItem('hi_theme', theme);
+    document.documentElement.setAttribute('data-theme', theme);
+  }
+}
+
 function openAccount() {
+  const themeSeg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Appearance' });
+  const drawTheme = () =>
+    themeSeg.replaceChildren(
+      ...[
+        ['system', 'Same as device'],
+        ['light', 'Light'],
+        ['dark', 'Dark'],
+      ].map(([key, label]) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            class: currentTheme() === key ? 'active' : '',
+            'aria-pressed': String(currentTheme() === key),
+            onclick: () => {
+              setTheme(key);
+              drawTheme();
+            },
+          },
+          label
+        )
+      )
+    );
+  drawTheme();
   const cur = h('input', { class: 'input', type: 'password', autocomplete: 'current-password' });
   const next = h('input', { class: 'input', type: 'password', autocomplete: 'new-password' });
   modal({
@@ -2470,6 +2506,8 @@ function openAccount() {
       'div',
       {},
       h('p', { style: 'margin-top:0' }, `${state.user.name} · ${state.user.email} · ${state.user.role}`),
+      h('div', { class: 'field' }, h('span', {}, 'Appearance'), themeSeg, h('span', { class: 'hint' }, 'Saved on this device.')),
+      h('h4', { class: 'form-section' }, 'Change password'),
       field('Current password', cur),
       field('New password', next, 'At least 8 characters.')
     ),
