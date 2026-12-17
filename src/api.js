@@ -452,11 +452,14 @@ r.get(
       where.push('(c.assigned_to IS NULL OR c.assigned_to = ?)');
       p.push(req.user.id);
     }
-    if (filter === 'open') where.push("c.status = 'open'");
+    // Snoozed conversations stay out of the working views until they wake up.
+    const awake = `(c.snoozed_until IS NULL OR c.snoozed_until <= ${Number(now())})`;
+    if (filter === 'open') where.push(`c.status = 'open' AND ${awake}`);
     else if (filter === 'mine') {
-      where.push("c.status = 'open' AND c.assigned_to = ?");
+      where.push(`c.status = 'open' AND c.assigned_to = ? AND ${awake}`);
       p.push(req.user.id);
-    } else if (filter === 'unassigned') where.push("c.status = 'open' AND c.assigned_to IS NULL");
+    } else if (filter === 'unassigned') where.push(`c.status = 'open' AND c.assigned_to IS NULL AND ${awake}`);
+    else if (filter === 'snoozed') where.push(`c.status = 'open' AND NOT ${awake}`);
     else if (filter === 'closed') where.push("c.status = 'closed'");
     else if (filter === 'overdue') {
       where.push("c.status = 'open' AND c.sla_due_at <= ?");
@@ -500,13 +503,14 @@ r.get(
     const last = page[page.length - 1];
     const nextCursor = rows.length > limit ? `${last.last_message_at ?? last.created_at}_${last.id}` : null;
     const counts = await get(
-      `SELECT COUNT(*) FILTER (WHERE status = 'open') AS open,
-              COUNT(*) FILTER (WHERE status = 'open' AND assigned_to = ?) AS mine,
-              COUNT(*) FILTER (WHERE status = 'open' AND assigned_to IS NULL) AS unassigned,
+      `SELECT COUNT(*) FILTER (WHERE status = 'open' AND ${awake}) AS open,
+              COUNT(*) FILTER (WHERE status = 'open' AND assigned_to = ? AND ${awake}) AS mine,
+              COUNT(*) FILTER (WHERE status = 'open' AND assigned_to IS NULL AND ${awake}) AS unassigned,
+              COUNT(*) FILTER (WHERE status = 'open' AND NOT ${awake}) AS snoozed,
               COUNT(*) FILTER (WHERE status = 'closed') AS closed,
               COUNT(*) FILTER (WHERE status = 'open' AND sla_due_at <= ?) AS overdue,
               COUNT(*) AS "all"
-       FROM contacts WHERE workspace_id = ?${limited ? ' AND (assigned_to IS NULL OR assigned_to = ?)' : ''}`,
+       FROM contacts c WHERE workspace_id = ?${limited ? ' AND (assigned_to IS NULL OR assigned_to = ?)' : ''}`,
       req.user.id,
       now(),
       req.ws,
@@ -918,6 +922,19 @@ r.patch(
         await logEvent(ws, id, uid, 'assigned', to ? `Assigned to ${user.name}` : 'Unassigned');
       }
     }
+    if ('snoozed_until' in b) {
+      // A time in the future snoozes the conversation; null wakes it.
+      const until = b.snoozed_until == null ? null : Number(b.snoozed_until);
+      if (until != null) {
+        if (!Number.isFinite(until) || until <= now()) throw httpError(400, 'Choose a time in the future');
+        if (until > now() + 366 * 86400_000) throw httpError(400, 'A conversation can be snoozed for up to a year');
+        if (c.status !== 'open' || b.status === 'closed') throw httpError(400, 'Only open conversations can be snoozed');
+      }
+      if (until !== (c.snoozed_until ?? null)) {
+        await run('UPDATE contacts SET snoozed_until = ? WHERE id = ?', until, id);
+        await logEvent(ws, id, uid, 'snooze', until ? `Snoozed until ${new Date(until).toISOString().slice(0, 16).replace('T', ' ')} UTC` : 'Snooze ended');
+      }
+    }
     if ('fields' in b) {
       if (!b.fields || typeof b.fields !== 'object' || Array.isArray(b.fields)) throw httpError(400, 'Fields must be an object');
       const next = { ...c.fields };
@@ -946,7 +963,7 @@ r.patch(
       if (!['open', 'closed'].includes(b.status)) throw httpError(400, 'Unknown status');
       if (b.status !== c.status) {
         await run(
-          `UPDATE contacts SET status = ?, unread = CASE WHEN ? = 'closed' THEN 0 ELSE unread END${b.status === 'closed' ? `, ${CLEAR_WAITING}` : ''} WHERE id = ?`,
+          `UPDATE contacts SET status = ?, unread = CASE WHEN ? = 'closed' THEN 0 ELSE unread END${b.status === 'closed' ? `, snoozed_until = NULL, ${CLEAR_WAITING}` : ''} WHERE id = ?`,
           b.status,
           b.status,
           id

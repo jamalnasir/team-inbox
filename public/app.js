@@ -165,6 +165,173 @@ function colorFor(seed) {
 }
 const avatar = (c, size = '') => h('div', { class: `avatar ${size}`, style: `background:${colorFor(c.wa_id)}` }, initials(displayName(c)));
 const userAvatar = (u) => h('div', { class: 'avatar', style: `background:${colorFor('u' + u.id)}`, title: u.name }, initials(u.name));
+const isSnoozed = (c) => c.status === 'open' && !!c.snoozed_until && c.snoozed_until > Date.now();
+const fmtUntil = (t) => new Date(t).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const snoozePill = (c) => (isSnoozed(c) ? h('span', { class: 'pill pill-snoozed', title: 'Hidden from Open until then, or until the contact writes' }, `💤 until ${fmtUntil(c.snoozed_until)}`) : null);
+
+/** Snooze choices, counted from now in the viewer's own time zone. */
+function snoozeOptions() {
+  const at = (days, hour) => {
+    const d = new Date();
+    d.setDate(d.getDate() + days);
+    d.setHours(hour, 0, 0, 0);
+    return d.getTime();
+  };
+  const toMonday = (8 - new Date().getDay()) % 7 || 7;
+  return [
+    ['In 1 hour', Date.now() + 3600_000],
+    ['In 3 hours', Date.now() + 3 * 3600_000],
+    ['Tomorrow, 9:00', at(1, 9)],
+    ['Next Monday, 9:00', at(toMonday, 9)],
+  ];
+}
+
+function openSnooze(anchor) {
+  const custom = h('input', { class: 'input input-sm', type: 'datetime-local', min: toLocalInput(Date.now()) });
+  const snooze = (until) => {
+    closePopover();
+    patchContact({ snoozed_until: until });
+  };
+  openPopover(
+    anchor,
+    h(
+      'div',
+      {},
+      snoozeOptions().map(([label, t]) => h('button', { class: 'popover-item', onclick: () => snooze(t) }, h('strong', {}, label), h('span', {}, fmtUntil(t)))),
+      h(
+        'div',
+        { class: 'snooze-custom' },
+        custom,
+        h(
+          'button',
+          {
+            class: 'btn btn-sm',
+            onclick: () => {
+              const t = new Date(custom.value).getTime();
+              if (!t || t <= Date.now()) return toast('Choose a time in the future', 'error');
+              snooze(t);
+            },
+          },
+          'Snooze'
+        )
+      )
+    ),
+    { below: true }
+  );
+}
+
+// ----- selecting several conversations -----
+let selecting = false;
+const selected = new Set();
+let bulkBusy = false;
+function setSelecting(on) {
+  selecting = on;
+  selected.clear();
+  renderList();
+}
+
+/** Apply one change to every selected conversation, a few at a time. */
+async function bulkApply(label, change) {
+  const ids = [...selected];
+  if (!ids.length) return;
+  bulkBusy = true;
+  renderBulkBar();
+  let failed = 0;
+  let firstError = '';
+  const queue = ids.slice();
+  // The list reloads while changes come in, so work from the conversations as they are now.
+  const before = new Map(state.contacts.map((c) => [c.id, c]));
+  await Promise.all(
+    Array.from({ length: 4 }, async () => {
+      for (let id = queue.shift(); id != null; id = queue.shift()) {
+        const c = before.get(id);
+        const body = c && change(c);
+        if (!body) continue; // nothing to change for this one
+        try {
+          await api('PATCH', `/contacts/${id}`, body);
+        } catch (e) {
+          failed++;
+          firstError ||= e.message;
+        }
+      }
+    })
+  );
+  toast(failed ? `${label}: ${ids.length - failed} done, ${failed} failed (${firstError})` : `${label}: ${ids.length} conversation${ids.length === 1 ? '' : 's'}`, failed ? 'error' : '');
+  bulkBusy = false;
+  setSelecting(false);
+  loadContacts();
+}
+
+function renderBulkBar() {
+  const bar = $('#bulk-bar');
+  if (!bar) return;
+  bar.classList.toggle('hidden', !selecting);
+  if (!selecting) return bar.replaceChildren();
+  const n = selected.size;
+  const assignable = can('inbox.assign') ? activeUsers() : activeUsers().filter((u) => u.id === state.user.id);
+  const assign = h(
+    'select',
+    {
+      class: 'input input-sm',
+      disabled: !n,
+      'aria-label': 'Assign selected conversations',
+      onchange: (e) => {
+        const v = e.target.value;
+        if (!v) return;
+        const to = v === 'none' ? null : Number(v);
+        bulkApply(to ? `Assigned to ${activeUsers().find((u) => u.id === to)?.name}` : 'Unassigned', (c) => (c.assigned_to === to ? null : { assigned_to: to }));
+      },
+    },
+    h('option', { value: '' }, 'Assign to…'),
+    h('option', { value: 'none' }, 'Nobody (unassign)'),
+    assignable.map((u) => h('option', { value: u.id }, u.id === state.user.id ? `${u.name} (me)` : u.name))
+  );
+  const tag = h('input', {
+    class: 'input input-sm',
+    placeholder: 'Add tag, Enter',
+    disabled: !n,
+    maxlength: '40',
+    'aria-label': 'Add a tag to selected conversations',
+    onkeydown: (e) => {
+      const v = e.target.value.trim();
+      if (e.key !== 'Enter' || !v) return;
+      bulkApply(`Tagged "${v}"`, (c) => (c.tags.includes(v) ? null : { tags: [...c.tags, v] }));
+    },
+  });
+  const allLoaded = state.contacts.length && state.contacts.every((c) => selected.has(c.id));
+  bar.replaceChildren(
+    h(
+      'div',
+      { class: 'bulk-row' },
+      h('strong', {}, `${n} selected`),
+      h(
+        'button',
+        {
+          class: 'btn btn-ghost btn-sm',
+          onclick: () => {
+            if (allLoaded) selected.clear();
+            else state.contacts.forEach((c) => selected.add(c.id));
+            renderList();
+          },
+        },
+        allLoaded ? 'Select none' : `Select all ${state.contacts.length}`
+      ),
+      h('button', { class: 'btn btn-ghost btn-sm', onclick: () => setSelecting(false) }, 'Done')
+    ),
+    h(
+      'div',
+      { class: 'bulk-row' },
+      assign,
+      tag,
+      state.filter === 'closed'
+        ? h('button', { class: 'btn btn-sm', disabled: !n, onclick: () => bulkApply('Reopened', (c) => (c.status === 'open' ? null : { status: 'open' })) }, 'Reopen')
+        : h('button', { class: 'btn btn-sm', disabled: !n, onclick: () => bulkApply('Closed', (c) => (c.status === 'closed' ? null : { status: 'closed' })) }, 'Close')
+    )
+  );
+  // The list redraws while a bulk change runs; keep the controls locked until it is done.
+  if (bulkBusy) bar.querySelectorAll('button, select, input').forEach((el) => (el.disabled = true));
+}
+
 /** Waiting for a reply longer than the workspace's response target. */
 const isOverdue = (c) => c.status === 'open' && !!c.sla_due_at && Date.now() >= c.sla_due_at;
 const overduePill = (c) =>
@@ -717,6 +884,9 @@ function connectSocket() {
   });
   socket.on('message:update', (m) => upsertDetail('messages', m));
   socket.on('note:new', (n) => upsertDetail('notes', n));
+  socket.on('snooze:ended', (d) => {
+    if (d.assigned_to == null || d.assigned_to === state.user.id) toast(`${d.name} is back from snooze`);
+  });
   socket.on('sla:overdue', (d) => {
     // Tell the person who has the chat, anyone when it is unassigned, and those who oversee the team.
     if (d.assigned_to == null || d.assigned_to === state.user.id || can('reports')) {
@@ -1007,7 +1177,19 @@ function renderInbox() {
     h(
       'div',
       { class: 'list-head' },
-      h('div', { class: 'list-title-row' }, h('h2', {}, 'Conversations'), can('inbox.reply') ? h('button', { class: 'btn btn-primary btn-sm', onclick: openNewChat }, '+ New chat') : null),
+      h(
+        'div',
+        { class: 'list-title-row' },
+        h('h2', {}, 'Conversations'),
+        can('inbox.reply')
+          ? h(
+              'div',
+              { class: 'list-title-actions' },
+              h('button', { class: 'btn btn-ghost btn-sm', id: 'btn-select', title: 'Select several conversations to assign, tag or close together', onclick: () => setSelecting(!selecting) }, 'Select'),
+              h('button', { class: 'btn btn-primary btn-sm', onclick: openNewChat }, '+ New chat')
+            )
+          : null
+      ),
       h('input', {
         class: 'input',
         type: 'search',
@@ -1022,7 +1204,8 @@ function renderInbox() {
       }),
       h('div', { class: 'filter-tabs', id: 'filter-tabs' }),
       stageSel,
-      h('div', { class: 'notif-prompt hidden', id: 'notif-prompt' })
+      h('div', { class: 'notif-prompt hidden', id: 'notif-prompt' }),
+      h('div', { class: 'bulk-bar hidden', id: 'bulk-bar' })
     ),
     h(
       'div',
@@ -1125,6 +1308,8 @@ function renderList() {
     ];
     // Only shown when a response target is set, or while this view is selected.
     if (state.settings.sla_minutes > 0 || state.filter === 'overdue') defs.splice(3, 0, ['overdue', 'Overdue']);
+    // Only shown while something is snoozed, or while this view is selected.
+    if (Number(state.counts.snoozed) > 0 || state.filter === 'snoozed') defs.splice(defs.length - 2, 0, ['snoozed', 'Snoozed']);
     tabs.replaceChildren(
       ...defs.map(([key, label]) =>
         h(
@@ -1146,6 +1331,10 @@ function renderList() {
   if (!list) return;
   updateTitle();
   renderNotifPrompt();
+  // Conversations that left the list (closed, reassigned, filtered out) are no longer selected.
+  for (const id of selected) if (!state.contacts.some((c) => c.id === id)) selected.delete(id);
+  renderBulkBar();
+  $('#btn-select')?.classList.toggle('active', selecting);
   if (!state.contacts.length) {
     list.replaceChildren(h('div', { class: 'empty' }, state.q ? 'No conversations match your search.' : 'No conversations here yet.'));
     return;
@@ -1156,7 +1345,16 @@ function renderList() {
       const draft = c.id !== state.current ? getDraft(c.id) : null;
       return h(
         'button',
-        { class: `contact-item ${c.id === state.current ? 'active' : ''} ${c.unread ? 'unread' : ''}`, onclick: () => openContact(c.id) },
+        {
+          class: `contact-item ${c.id === state.current ? 'active' : ''} ${c.unread ? 'unread' : ''} ${selecting && selected.has(c.id) ? 'picked' : ''}`,
+          'aria-pressed': selecting ? String(selected.has(c.id)) : null,
+          onclick: () => {
+            if (!selecting) return openContact(c.id);
+            if (!selected.delete(c.id)) selected.add(c.id);
+            renderList();
+          },
+        },
+        selecting ? h('span', { class: `pick-box ${selected.has(c.id) ? 'on' : ''}`, 'aria-hidden': 'true' }, selected.has(c.id) ? '✓' : '') : null,
         avatar(c),
         h(
           'div',
@@ -1177,6 +1375,7 @@ function renderList() {
             h('span', { class: 'ci-assignee' }, c.assignee_name ? c.assignee_name : 'Unassigned'),
             c.status === 'closed' ? h('span', { class: 'pill' }, 'Closed') : null,
             overduePill(c),
+            snoozePill(c),
             viewers.length ? h('span', { title: `${viewers.map((v) => v.name).join(', ')} viewing` }, '👀') : null
           )
         )
@@ -1289,6 +1488,7 @@ function renderChatHead() {
     avatar(c),
     h('div', { class: 'chat-title' }, h('div', { class: 'chat-name' }, displayName(c)), h('div', { class: 'muted small' }, `+${c.wa_id} · ${c.stage}`)),
     overduePill(c),
+    snoozePill(c),
     viewers.length ? h('span', { class: 'viewing-chip' }, `${viewers.map((v) => v.name).join(', ')} also viewing`) : null,
     h(
       'div',
@@ -1296,6 +1496,11 @@ function renderChatHead() {
       !c.assigned_to && reply ? h('button', { class: 'btn btn-sm', onclick: () => patchContact({ assigned_to: state.user.id }) }, 'Take it') : null,
       assign,
       reply ? h('button', { class: 'btn btn-sm', onclick: () => patchContact({ status: c.status === 'open' ? 'closed' : 'open' }) }, c.status === 'open' ? '✓ Close' : '↺ Reopen') : null,
+      reply && c.status === 'open'
+        ? isSnoozed(c)
+          ? h('button', { class: 'btn btn-sm', title: 'Bring this conversation back into Open now', onclick: () => patchContact({ snoozed_until: null }) }, 'Wake')
+          : h('button', { class: 'icon-btn', title: 'Snooze: hide until later', 'aria-label': 'Snooze this conversation', onclick: (e) => openSnooze(e.currentTarget) }, '💤')
+        : null,
       state.whatsapp.mock && reply
         ? h('button', { class: 'icon-btn', title: 'Simulate a reply from this contact', 'aria-label': 'Simulate a reply from this contact', onclick: () => openSimulator(c) }, '💬')
         : null,

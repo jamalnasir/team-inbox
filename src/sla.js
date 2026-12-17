@@ -45,6 +45,16 @@ export async function startWaiting(ws, contactId, since) {
 /** SQL fragment that ends the wait, for use in UPDATE contacts statements. */
 export const CLEAR_WAITING = 'waiting_since = NULL, sla_due_at = NULL, sla_alerted_at = NULL';
 
+/** Snoozed conversations whose time has come go back into the inbox, and their owner is told. */
+export async function wakeSnoozed() {
+  const due = await all('UPDATE contacts SET snoozed_until = NULL WHERE snoozed_until IS NOT NULL AND snoozed_until <= ? RETURNING *', now());
+  for (const c of due) {
+    await logEvent(c.workspace_id, c.id, null, 'snooze', 'Snooze ended');
+    await pushContact(c.workspace_id, c.id);
+    emit(c.workspace_id, 'snooze:ended', { contact_id: c.id, name: contactName(c), assigned_to: c.assigned_to });
+  }
+}
+
 /** After the target or the business hours change: work out every waiting contact's due time again. */
 export async function recomputeSla(ws) {
   const s = await slaSettings(ws);
@@ -84,11 +94,12 @@ async function runSlaCheck() {
   if (running) return;
   running = true;
   try {
+    await wakeSnoozed();
     // Claiming with SKIP LOCKED means several app instances never flag the same chat twice.
     const overdue = await all(
       `UPDATE contacts SET sla_alerted_at = ?
        WHERE id IN (
-         SELECT id FROM contacts WHERE status = 'open' AND sla_due_at <= ? AND sla_alerted_at IS NULL
+         SELECT id FROM contacts WHERE status = 'open' AND sla_due_at <= ? AND sla_alerted_at IS NULL AND snoozed_until IS NULL
          ORDER BY sla_due_at LIMIT 100 FOR UPDATE SKIP LOCKED
        ) RETURNING *`,
       now(),

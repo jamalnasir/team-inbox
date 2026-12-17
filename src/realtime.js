@@ -62,7 +62,7 @@ function broadcastPresence(ws) {
 }
 
 // Events about one conversation. Limited users only get them for conversations they can see.
-const CONTACT_EVENTS = new Set(['contact:update', 'message:new', 'message:update', 'note:new', 'event:new', 'followup:update', 'sla:overdue']);
+const CONTACT_EVENTS = new Set(['contact:update', 'message:new', 'message:update', 'note:new', 'event:new', 'followup:update', 'sla:overdue', 'snooze:ended']);
 
 /** Push an event to everyone signed in to one workspace (respecting what each role may see). */
 export function emit(ws, event, data) {

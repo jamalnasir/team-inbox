@@ -342,13 +342,14 @@ export async function handleInbound(ws, { waId, profileName, msg }) {
 
   await run(
     `UPDATE contacts SET last_inbound_at = ?, last_message_at = ?, last_message_preview = ?,
-       unread = unread + 1, status = 'open' WHERE id = ?`,
+       unread = unread + 1, status = 'open', snoozed_until = NULL WHERE id = ?`,
     ts,
     ts,
     preview(p.body, p.type),
     c.id
   );
   if (c.status === 'closed') await logEvent(ws, c.id, null, 'reopened', 'Reopened: contact sent a new message');
+  if (c.snoozed_until && c.snoozed_until > ts) await logEvent(ws, c.id, null, 'snooze', 'Snooze ended: contact sent a new message');
   if (!c.waiting_since) await startWaiting(ws, c.id, ts);
 
   const cancelled = await all(

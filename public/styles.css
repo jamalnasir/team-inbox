@@ -70,6 +70,18 @@ textarea.input { resize: vertical; min-height: 70px; }
   background: #eef0f3; color: #475467; white-space: nowrap;
 }
 .pill-stage { background: var(--primary-soft); color: var(--primary); }
+.pill-snoozed { background: #f0ecff; color: #5b3fd1; white-space: nowrap; }
+.snooze-custom { display: flex; gap: 6px; padding: 8px 6px 4px; border-top: 1px solid var(--line); margin-top: 4px; }
+.snooze-custom .input { flex: 1; min-width: 0; }
+.list-title-actions { display: flex; gap: 6px; align-items: center; }
+#btn-select.active { background: var(--primary-soft); color: var(--primary); }
+.bulk-bar { background: var(--primary-soft); border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.bulk-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 13px; }
+.bulk-row strong { margin-right: auto; }
+.bulk-row .input { flex: 1; min-width: 90px; }
+.pick-box { width: 18px; height: 18px; border: 2px solid var(--line-strong); border-radius: 5px; display: grid; place-items: center; font-size: 12px; color: #fff; flex-shrink: 0; align-self: center; background: #fff; }
+.pick-box.on { background: var(--primary); border-color: var(--primary); }
+.contact-item.picked { background: var(--primary-soft); }
 .pill-overdue { background: var(--danger-soft); color: var(--danger); font-weight: 600; white-space: nowrap; }
 .pill-pending { background: #eef4ff; color: #2952cc; }
 .pill-sent { background: var(--primary-soft); color: var(--primary); }

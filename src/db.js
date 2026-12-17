@@ -403,6 +403,13 @@ const MIGRATIONS = [
   );
   CREATE INDEX webhooks_ws ON webhooks (workspace_id);
   `,
+
+  // 12: snooze. A snoozed conversation leaves the Open, Mine and Unassigned views until this time,
+  // or until the contact writes again.
+  `
+  ALTER TABLE contacts ADD COLUMN snoozed_until BIGINT;
+  CREATE INDEX contacts_snoozed ON contacts (snoozed_until) WHERE snoozed_until IS NOT NULL;
+  `,
 ];
 
 export async function migrate() {

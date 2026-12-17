@@ -39,7 +39,9 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
 - **One number, many people.** Every message to the company's WhatsApp number shows up for the whole team. Customers only ever see the company number.
 - **Real-time.** New messages, delivery and read receipts, assignments and notes appear instantly for everyone (Socket.IO).
 - **No double replies.** Live "also viewing" and "typing…" indicators show who is working on a chat.
-- **Views:** Open, Mine, Unassigned, Closed and All, each with counts and unread badges.
+- **Views:** Open, Mine, Unassigned, Closed and All, each with counts and unread badges. Overdue and Snoozed appear when they have something in them.
+- **Bulk actions.** Select several conversations and assign, tag, close or reopen them together.
+- **Snooze.** Hide a conversation until later today, tomorrow, next Monday or a time you pick. It comes back by itself then, or sooner if the contact writes.
 - **No limits on history.** The conversation list and long chats load more as you scroll.
 - **Search** across names, phone numbers, message text and internal notes, plus filters by pipeline stage and tag.
 - **Media both ways.** Images, documents, voice notes and video from contacts are shown in the chat. The team can send images, videos, audio files and documents with the **Attach** button, by pasting, or by dropping a file on the conversation.
@@ -527,11 +529,11 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 
 | Method | Path | Permission | Description |
 | --- | --- | --- | --- |
-| GET | `/contacts` | signed in | List with `filter` (open, mine, unassigned, overdue, closed, all), `stage`, `tag`, `q`. Paged: `limit` (default 50, max 500) and `before` (the `next_cursor` of the previous page) |
+| GET | `/contacts` | signed in | List with `filter` (open, mine, unassigned, overdue, snoozed, closed, all), `stage`, `tag`, `q`. Paged: `limit` (default 50, max 500) and `before` (the `next_cursor` of the previous page) |
 | POST | `/contacts` | `inbox.reply` | Start a chat with a template |
 | GET | `/contacts/:id` | signed in | The newest 60 messages (`more` says whether older ones exist), notes, events, follow-ups |
 | GET | `/contacts/:id/messages` | signed in | Older messages: `before=<created_at>_<id>` of the oldest loaded message, `limit` (default 60, max 200) |
-| PATCH | `/contacts/:id` | `inbox.reply` | Name, stage, tags, status, assignee, `fields` (values by field key) |
+| PATCH | `/contacts/:id` | `inbox.reply` | Name, stage, tags, status, assignee, `fields` (values by field key), `snoozed_until` (a time in milliseconds, or null to wake) |
 | PUT | `/contact-fields` | `contacts.manage` | Define the workspace's contact fields: `{ fields: [{ key, label }] }` |
 | GET | `/contacts.csv` | `contacts.manage` | Every contact as a CSV file |
 | POST | `/contacts/import` | `contacts.manage` | Import contacts from `{ csv }` (up to 5,000 rows). Needs a "Phone" column; optional Name, Stage, Tags and one column per contact field |
