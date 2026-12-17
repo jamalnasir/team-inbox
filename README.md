@@ -39,6 +39,7 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
 - **Real-time.** New messages, delivery and read receipts, assignments and notes appear instantly for everyone (Socket.IO).
 - **No double replies.** Live "also viewing" and "typing…" indicators show who is working on a chat.
 - **Views:** Open, Mine, Unassigned, Closed and All, each with counts and unread badges.
+- **No limits on history.** The conversation list and long chats load more as you scroll.
 - **Search** across names, phone numbers, message text and internal notes, plus filters by pipeline stage and tag.
 - **Media both ways.** Images, documents, voice notes and video from contacts are shown in the chat. The team can send images, videos, audio files and documents with the **Attach** button, by pasting, or by dropping a file on the conversation.
 
@@ -494,9 +495,10 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 
 | Method | Path | Permission | Description |
 | --- | --- | --- | --- |
-| GET | `/contacts` | signed in | List with `filter` (open, mine, unassigned, closed, all), `stage`, `tag`, `q` |
+| GET | `/contacts` | signed in | List with `filter` (open, mine, unassigned, closed, all), `stage`, `tag`, `q`. Paged: `limit` (default 50, max 500) and `before` (the `next_cursor` of the previous page) |
 | POST | `/contacts` | `inbox.reply` | Start a chat with a template |
-| GET | `/contacts/:id` | signed in | Messages, notes, events, follow-ups |
+| GET | `/contacts/:id` | signed in | The newest 60 messages (`more` says whether older ones exist), notes, events, follow-ups |
+| GET | `/contacts/:id/messages` | signed in | Older messages: `before=<created_at>_<id>` of the oldest loaded message, `limit` (default 60, max 200) |
 | PATCH | `/contacts/:id` | `inbox.reply` | Name, stage, tags, status, assignee |
 | DELETE | `/contacts/:id` | `contacts.delete` | Delete a conversation |
 | POST | `/contacts/:id/read` | `inbox.reply` | Mark as read (also sends a WhatsApp read receipt) |

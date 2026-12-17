@@ -401,10 +401,34 @@ r.patch(
 
 // ----- conversations -----
 
+// Lists are paged with a cursor "<timestamp>_<id>" pointing at the last row already shown.
+const parseCursor = (v) => {
+  const m = /^(\d{1,16})_(\d{1,16})$/.exec(String(v || ''));
+  if (v && !m) throw httpError(400, 'Invalid cursor');
+  return m ? [Number(m[1]), Number(m[2])] : null;
+};
+const pageSize = (v, def, max) => Math.min(max, Math.max(1, Number.parseInt(v, 10) || def));
+
+/** One page of a conversation's messages, oldest first, ending just before `before`. */
+async function messagePage(ws, contactId, before, limit) {
+  const rows = await all(
+    `SELECT m.*, u.name AS user_name FROM messages m LEFT JOIN users u ON u.id = m.user_id
+     WHERE m.workspace_id = ? AND m.contact_id = ?${before ? ' AND (m.created_at, m.id) < (?::bigint, ?::bigint)' : ''}
+     ORDER BY m.created_at DESC, m.id DESC LIMIT ${limit + 1}`,
+    ws,
+    contactId,
+    ...(before || [])
+  );
+  const more = rows.length > limit;
+  return { messages: rows.slice(0, limit).reverse(), more };
+}
+
 r.get(
   '/contacts',
   ah(async (req, res) => {
     const { filter = 'open', stage, tag, q } = req.query;
+    const limit = pageSize(req.query.limit, 50, 500);
+    const before = parseCursor(req.query.before);
     const where = ['c.workspace_id = ?'];
     const p = [req.ws];
     const limited = !can(req.user, 'inbox.all');
@@ -443,12 +467,17 @@ r.get(
       }
       where.push(`(${ors.join(' OR ')})`);
     }
+    const sortKey = 'COALESCE(c.last_message_at, c.created_at)';
     const rows = await all(
       `SELECT c.*, u.name AS assignee_name FROM contacts c LEFT JOIN users u ON u.id = c.assigned_to
-       WHERE ${where.join(' AND ')}
-       ORDER BY COALESCE(c.last_message_at, c.created_at) DESC LIMIT 300`,
-      ...p
+       WHERE ${where.join(' AND ')}${before ? ` AND (${sortKey}, c.id) < (?::bigint, ?::bigint)` : ''}
+       ORDER BY ${sortKey} DESC, c.id DESC LIMIT ${limit + 1}`,
+      ...p,
+      ...(before || [])
     );
+    const page = rows.slice(0, limit);
+    const last = page[page.length - 1];
+    const nextCursor = rows.length > limit ? `${last.last_message_at ?? last.created_at}_${last.id}` : null;
     const counts = await get(
       `SELECT COUNT(*) FILTER (WHERE status = 'open') AS open,
               COUNT(*) FILTER (WHERE status = 'open' AND assigned_to = ?) AS mine,
@@ -460,7 +489,7 @@ r.get(
       req.ws,
       ...(limited ? [req.user.id] : [])
     );
-    res.json({ contacts: rows.map(serializeContact), counts });
+    res.json({ contacts: page.map(serializeContact), counts, next_cursor: nextCursor });
   })
 );
 
@@ -541,14 +570,9 @@ r.get(
   ah(async (req, res) => {
     const id = toId(req.params.id);
     const contact = await requireContact(req, id);
-    const messages = await all(
-      `SELECT * FROM (
-         SELECT m.*, u.name AS user_name FROM messages m LEFT JOIN users u ON u.id = m.user_id
-         WHERE m.workspace_id = ? AND m.contact_id = ? ORDER BY m.created_at DESC, m.id DESC LIMIT 1000
-       ) x ORDER BY created_at, id`,
-      req.ws,
-      id
-    );
+    // The newest messages; older ones are fetched page by page from /contacts/:id/messages.
+    const { messages, more } = await messagePage(req.ws, id, null, 60);
+    const { n: messageCount } = await get('SELECT COUNT(*)::int AS n FROM messages WHERE workspace_id = ? AND contact_id = ?', req.ws, id);
     const notes = await all(
       'SELECT n.*, u.name AS user_name FROM notes n LEFT JOIN users u ON u.id = n.user_id WHERE n.workspace_id = ? AND n.contact_id = ? ORDER BY n.created_at',
       req.ws,
@@ -563,7 +587,17 @@ r.get(
     for (const f of await all('SELECT id FROM followups WHERE workspace_id = ? AND contact_id = ? ORDER BY send_at DESC LIMIT 50', req.ws, id)) {
       followups.push(await followupRow(req.ws, f.id));
     }
-    res.json({ contact, messages, notes, events, followups });
+    res.json({ contact, messages, more, message_count: messageCount, notes, events, followups });
+  })
+);
+
+// Older messages of a conversation: ?before=<created_at>_<id> of the oldest one already loaded.
+r.get(
+  '/contacts/:id/messages',
+  ah(async (req, res) => {
+    const id = toId(req.params.id);
+    await requireContact(req, id);
+    res.json(await messagePage(req.ws, id, parseCursor(req.query.before), pageSize(req.query.limit, 60, 200)));
   })
 );
 

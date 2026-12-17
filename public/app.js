@@ -750,7 +750,12 @@ function upsertDetail(key, item) {
   const list = state.detail[key];
   const i = list.findIndex((x) => x.id === item.id);
   if (i >= 0) list[i] = item;
-  else list.push(item);
+  else {
+    // An update for a message that is not loaded (an earlier page) is not a new message.
+    if (key === 'messages' && list.length && item.created_at < list[0].created_at) return;
+    list.push(item);
+    if (key === 'messages') state.detail.message_count = (state.detail.message_count || 0) + 1;
+  }
   renderTimeline();
 }
 
@@ -1007,7 +1012,18 @@ function renderInbox() {
       stageSel,
       h('div', { class: 'notif-prompt hidden', id: 'notif-prompt' })
     ),
-    h('div', { class: 'contact-list', id: 'contact-list' }, h('div', { class: 'loading' }, 'Loading…'))
+    h(
+      'div',
+      {
+        class: 'contact-list',
+        id: 'contact-list',
+        onscroll: (e) => {
+          const el = e.currentTarget;
+          if (el.scrollHeight - el.scrollTop - el.clientHeight < 300) loadMoreContacts();
+        },
+      },
+      h('div', { class: 'loading' }, 'Loading…')
+    )
   );
   const chat = h('section', { class: 'chat-pane', id: 'chat-pane' }, chatEmpty());
   const side = h('aside', { class: 'side-pane', id: 'side-pane' });
@@ -1028,20 +1044,60 @@ const chatEmpty = () =>
   );
 
 let listSeq = 0;
-async function loadContacts() {
-  if (state.view !== 'inbox') return;
-  const seq = ++listSeq;
+const LIST_PAGE = 50;
+let listKey = '';
+let listCursor = null;
+let listLoadingMore = false;
+const listQuery = () => {
   const qs = new URLSearchParams({ filter: state.filter });
   if (state.stage) qs.set('stage', state.stage);
   if (state.q.trim()) qs.set('q', state.q.trim());
+  return qs;
+};
+
+/** Load the conversation list. A refresh of the same view keeps as many rows as were already loaded. */
+async function loadContacts() {
+  if (state.view !== 'inbox') return;
+  const seq = ++listSeq;
+  const qs = listQuery();
+  const key = qs.toString();
+  const sameView = key === listKey;
+  qs.set('limit', sameView ? Math.min(500, Math.max(LIST_PAGE, state.contacts.length)) : LIST_PAGE);
   try {
     const d = await api('GET', '/contacts?' + qs);
     if (seq !== listSeq) return;
+    listKey = key;
+    listCursor = d.next_cursor;
     state.contacts = d.contacts;
     state.counts = d.counts;
+    if (!sameView) $('#contact-list')?.scrollTo(0, 0);
     renderList();
   } catch (e) {
     toast(e.message, 'error');
+  }
+}
+
+/** Next page of the conversation list, added below what is shown. */
+async function loadMoreContacts() {
+  if (!listCursor || listLoadingMore || state.view !== 'inbox') return;
+  listLoadingMore = true;
+  const seq = listSeq;
+  const qs = listQuery();
+  qs.set('limit', LIST_PAGE);
+  qs.set('before', listCursor);
+  renderList();
+  try {
+    const d = await api('GET', '/contacts?' + qs);
+    if (seq === listSeq) {
+      const have = new Set(state.contacts.map((c) => c.id));
+      state.contacts.push(...d.contacts.filter((c) => !have.has(c.id)));
+      listCursor = d.next_cursor;
+    }
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    listLoadingMore = false;
+    renderList();
   }
 }
 
@@ -1110,7 +1166,10 @@ function renderList() {
           )
         )
       );
-    })
+    }),
+    listCursor
+      ? h('button', { class: 'load-more', disabled: listLoadingMore, onclick: loadMoreContacts }, listLoadingMore ? 'Loading…' : 'Load more conversations')
+      : null
   );
 }
 
@@ -1152,7 +1211,13 @@ function renderChat() {
   const chat = $('#chat-pane');
   chat.replaceChildren(
     h('div', { class: 'chat-head', id: 'chat-head' }),
-    h('div', { class: 'timeline', id: 'timeline' }),
+    h('div', {
+      class: 'timeline',
+      id: 'timeline',
+      onscroll: (e) => {
+        if (e.currentTarget.scrollTop < 200) loadOlderMessages();
+      },
+    }),
     h('div', { class: 'typing', id: 'typing' }),
     buildComposer()
   );
@@ -1251,6 +1316,11 @@ function mediaEl(m) {
   if (!m.media_id) return null;
   if (m.type === 'image' || m.type === 'sticker') {
     const img = h('img', { class: 'media-img', alt: m.body || (m.direction === 'out' ? 'Image sent by the team' : 'Image from contact') });
+    // An image gets its height once loaded; keep a chat that was at the bottom at the bottom.
+    img.onload = () => {
+      const tl = $('#timeline');
+      if (tl && tl.scrollHeight - tl.scrollTop - tl.clientHeight < img.offsetHeight + 150) tl.scrollTop = tl.scrollHeight;
+    };
     loadBlob(m.media_id)
       .then((u) => {
         img.src = u;
@@ -1407,11 +1477,38 @@ function msgEl(m) {
   );
 }
 
+let olderLoading = false;
+/** Earlier page of the open conversation, added above what is shown without moving the view. */
+async function loadOlderMessages() {
+  const d = state.detail;
+  if (!d?.more || olderLoading || !d.messages.length) return;
+  olderLoading = true;
+  const oldest = d.messages[0];
+  try {
+    const r = await api('GET', `/contacts/${d.contact.id}/messages?before=${oldest.created_at}_${oldest.id}`);
+    if (state.detail !== d) return;
+    const have = new Set(d.messages.map((m) => m.id));
+    d.messages.unshift(...r.messages.filter((m) => !have.has(m.id)));
+    d.more = r.more;
+    const tl = $('#timeline');
+    const fromBottom = tl ? tl.scrollHeight - tl.scrollTop : 0;
+    olderLoading = false;
+    renderTimeline();
+    if (tl) tl.scrollTop = tl.scrollHeight - fromBottom;
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    olderLoading = false;
+  }
+}
+
 function renderTimeline(forceBottom = false) {
   const tl = $('#timeline');
   if (!tl || !state.detail) return;
   const nearBottom = tl.scrollHeight - tl.scrollTop - tl.clientHeight < 150;
   const d = state.detail;
+  // While earlier messages are not loaded, notes and activity from before them stay hidden too.
+  const from = d.more && d.messages.length ? d.messages[0].created_at : 0;
   const items = [
     ...d.messages.map((x) => ({ t: x.created_at, k: 0, x, el: msgEl })),
     ...d.notes.map((x) => ({
@@ -1427,9 +1524,12 @@ function renderTimeline(forceBottom = false) {
       x,
       el: (e) => h('div', { class: 'event' }, `${e.detail}${e.user_name ? ` · ${e.user_name}` : ''} · ${fmtTime(e.created_at)}`),
     })),
-  ].sort((a, b) => a.t - b.t || a.k - b.k || a.x.id - b.x.id);
+  ]
+    .filter((it) => it.t >= from)
+    .sort((a, b) => a.t - b.t || a.k - b.k || a.x.id - b.x.id);
 
   const nodes = [];
+  if (d.more) nodes.push(h('button', { class: 'load-more', onclick: loadOlderMessages }, 'Load earlier messages'));
   let lastDay = '';
   for (const it of items) {
     const day = new Date(it.t).toDateString();
@@ -1997,7 +2097,7 @@ function renderSide() {
       h('div', { class: 'info-row' }, h('span', {}, 'Assigned to'), h('span', {}, c.assignee_name || 'Nobody')),
       h('div', { class: 'info-row' }, h('span', {}, 'First contact'), h('span', {}, fmtDateTime(c.created_at))),
       h('div', { class: 'info-row' }, h('span', {}, 'Last message from contact'), h('span', {}, c.last_inbound_at ? fmtDateTime(c.last_inbound_at) : '—')),
-      h('div', { class: 'info-row' }, h('span', {}, 'Messages'), h('span', {}, String(d.messages.length)))
+      h('div', { class: 'info-row' }, h('span', {}, 'Messages'), h('span', {}, String(d.message_count ?? d.messages.length)))
     ),
     h(
       'div',

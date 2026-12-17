@@ -170,6 +170,9 @@ textarea.input { resize: vertical; min-height: 70px; }
 .filter-tabs button.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
 .filter-tabs .count { font-size: 11px; opacity: 0.8; }
 .contact-list { overflow-y: auto; flex: 1; }
+.load-more { display: block; width: 100%; border: none; background: none; color: var(--primary); font-weight: 600; font-size: 13px; padding: 12px; cursor: pointer; flex-shrink: 0; }
+.load-more:disabled { color: var(--muted); cursor: default; }
+.timeline .load-more { align-self: center; width: auto; background: #fff; border-radius: 999px; padding: 5px 14px; box-shadow: 0 1px 1px rgba(0,0,0,.05); }
 .contact-item {
   display: flex; gap: 10px; width: 100%; text-align: left; border: none; background: none; padding: 12px 14px;
   border-bottom: 1px solid #f0f1f4; cursor: pointer;
