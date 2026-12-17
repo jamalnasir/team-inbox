@@ -16,6 +16,7 @@
     "bcryptjs": "^2.4.3",
     "express": "^4.21.2",
     "jsonwebtoken": "^9.0.2",
+    "nodemailer": "^10.6.7",
     "pg": "^8.23.1",
     "socket.io": "^4.8.1",
     "stripe": "^18.5.0"

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { get, tx, getPlatformSetting, setPlatformSetting } from './db.js';
+import { get, run, tx, getPlatformSetting, setPlatformSetting } from './db.js';
 import { now } from './util.js';
 import { randomToken } from './secrets.js';
 
@@ -26,6 +26,7 @@ export const publicUser = (u) =>
     email: u.email,
     role: u.role,
     active: !!u.active,
+    invited: !!u.invited_at,
     is_superadmin: !!u.is_superadmin,
     permissions: permissionsOf(u.role),
   };
@@ -34,14 +35,69 @@ export const signToken = (user) => jwt.sign({ uid: user.id }, secret, { expiresI
 
 export async function userFromToken(token) {
   if (!token) return null;
-  let uid;
+  let uid, iat;
   try {
-    ({ uid } = jwt.verify(token, secret));
+    ({ uid, iat } = jwt.verify(token, secret));
   } catch {
     return null;
   }
-  const u = await get('SELECT id, workspace_id, name, email, role, active, is_superadmin FROM users WHERE id = ?', uid);
-  return u && u.active ? publicUser(u) : null;
+  const u = await get('SELECT id, workspace_id, name, email, role, active, is_superadmin, sessions_valid_from FROM users WHERE id = ?', uid);
+  // A password reset signs out every session that was started before it.
+  if (!u || !u.active || iat < Math.floor(Number(u.sessions_valid_from) / 1000)) return null;
+  return publicUser(u);
+}
+
+// ---------- one-time links: password reset and invites ----------
+const LINK_TTL = { reset: 60 * 60_000, invite: 7 * 86400_000 };
+const hashLinkToken = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
+
+/** Create a one-time link token for a user, replacing any earlier one of the same kind. */
+export async function createLinkToken(userId, kind) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  await run('DELETE FROM auth_tokens WHERE user_id = ? AND kind = ?', userId, kind);
+  await run(
+    'INSERT INTO auth_tokens (user_id, kind, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
+    userId,
+    kind,
+    hashLinkToken(token),
+    now() + LINK_TTL[kind],
+    now()
+  );
+  return token;
+}
+
+/** The link's kind and its user, or null when the link is unknown, expired, or the account is deactivated. */
+export async function findLinkToken(token) {
+  if (!token || String(token).length > 200) return null;
+  const row = await get(
+    `SELECT t.kind, u.*, w.name AS workspace_name FROM auth_tokens t
+       JOIN users u ON u.id = t.user_id JOIN workspaces w ON w.id = u.workspace_id
+     WHERE t.token_hash = ? AND t.expires_at > ? AND u.active`,
+    hashLinkToken(token),
+    now()
+  );
+  return row ? { kind: row.kind, user: row, workspace: row.workspace_name } : null;
+}
+
+/** Use a link: set the password (and name, for invites), end other sessions, and drop the user's links. */
+export async function consumeLinkToken(token, { password, name }) {
+  const link = await findLinkToken(token);
+  if (!link) return null;
+  const hash = await hashPassword(password);
+  return tx(async (db) => {
+    // Deleting first makes the link single-use even if two requests arrive together.
+    const gone = await db.get('DELETE FROM auth_tokens WHERE token_hash = ? RETURNING id', hashLinkToken(token));
+    if (!gone) return null;
+    await db.run('DELETE FROM auth_tokens WHERE user_id = ?', link.user.id);
+    return db.get(
+      'UPDATE users SET password_hash = ?, name = COALESCE(?, name), invited_at = NULL, sessions_valid_from = ? WHERE id = ? RETURNING *',
+      hash,
+      link.kind === 'invite' ? name || null : null,
+      // Whole seconds, so the sign-in token issued right after this stays valid.
+      Math.floor(now() / 1000) * 1000,
+      link.user.id
+    );
+  });
 }
 
 export async function requireAuth(req, res, next) {

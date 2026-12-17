@@ -302,6 +302,23 @@ const MIGRATIONS = [
   ALTER TABLE messages ADD COLUMN reaction_in TEXT;
   ALTER TABLE messages ADD COLUMN reaction_out TEXT;
   `,
+
+  // 6: password reset and invite links. Only a hash of each link's token is stored.
+  // users.invited_at is set while an invite is waiting to be accepted.
+  // Sign-in tokens issued before users.sessions_valid_from stop working (set on password reset).
+  `
+  CREATE TABLE auth_tokens (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('reset', 'invite')),
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at BIGINT NOT NULL,
+    created_at BIGINT NOT NULL
+  );
+  CREATE INDEX auth_tokens_user ON auth_tokens (user_id);
+  ALTER TABLE users ADD COLUMN invited_at BIGINT;
+  ALTER TABLE users ADD COLUMN sessions_valid_from BIGINT NOT NULL DEFAULT 0;
+  `,
 ];
 
 export async function migrate() {

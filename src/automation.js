@@ -61,8 +61,8 @@ export function validateBusinessHours(bh) {
 export async function autoAssign(ws, contactId) {
   const mode = await getSetting(ws, 'auto_assign');
   if (mode === 'off') return;
-  let pool = await all('SELECT id, name FROM users WHERE workspace_id = ? AND active AND role = ANY(?) ORDER BY id', ws, ASSIGNEE_ROLES);
-  if (!pool.length) pool = await all('SELECT id, name FROM users WHERE workspace_id = ? AND active ORDER BY id', ws);
+  let pool = await all('SELECT id, name FROM users WHERE workspace_id = ? AND active AND invited_at IS NULL AND role = ANY(?) ORDER BY id', ws, ASSIGNEE_ROLES);
+  if (!pool.length) pool = await all('SELECT id, name FROM users WHERE workspace_id = ? AND active AND invited_at IS NULL ORDER BY id', ws);
   if (!pool.length) return;
 
   let next;

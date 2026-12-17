@@ -335,7 +335,134 @@ const industrySample = () =>
 // ---------- auth ----------
 let authMode = location.hash === '#signup' ? 'signup' : 'login';
 
+/** One-time link screens: "#reset/<token>" from a password reset email, "#invite/<token>" from a team invite. */
+const linkToken = () => location.hash.match(/^#(?:reset|invite)\/([\w-]+)/)?.[1] || null;
+
+async function renderLinkScreen(token) {
+  const wrap = (...children) => $('#app').replaceChildren(h('div', { class: 'login-wrap' }, h('div', { class: 'login-card' }, h('div', { class: 'logo' }, logoSvg()), ...children)));
+  const toSignIn = h(
+    'p',
+    { class: 'muted small', style: 'margin:14px 0 0;text-align:center' },
+    h(
+      'a',
+      {
+        href: '#',
+        onclick: (e) => {
+          e.preventDefault();
+          history.replaceState(null, '', location.pathname);
+          authMode = 'login';
+          boot();
+        },
+      },
+      'Back to sign in'
+    )
+  );
+  let link;
+  try {
+    link = await api('GET', `/auth/link/${encodeURIComponent(token)}`);
+  } catch (e) {
+    return wrap(h('h1', {}, 'This link no longer works'), h('p', { class: 'muted' }, e.message), toSignIn);
+  }
+  const invite = link.kind === 'invite';
+  const err = h('div', { class: 'form-error' });
+  const name = h('input', { class: 'input', autocomplete: 'name', required: true, value: link.name });
+  const password = h('input', { class: 'input', type: 'password', autocomplete: 'new-password', required: true, minlength: '8' });
+  const btn = h('button', { class: 'btn btn-primary', type: 'submit' }, invite ? 'Join the team' : 'Save and sign in');
+  $('#app').replaceChildren(
+    h(
+      'div',
+      { class: 'login-wrap' },
+      h(
+        'form',
+        {
+          class: 'login-card',
+          onsubmit: async (e) => {
+            e.preventDefault();
+            btn.disabled = true;
+            err.textContent = '';
+            try {
+              const r = await api('POST', '/auth/link', { token, password: password.value, ...(invite ? { name: name.value } : {}) });
+              history.replaceState(null, '', location.pathname);
+              socket?.disconnect();
+              socket = null;
+              await finishSignIn(r.token);
+            } catch (ex) {
+              err.textContent = ex.message;
+              btn.disabled = false;
+            }
+          },
+        },
+        h('div', { class: 'logo' }, logoSvg()),
+        h('h1', {}, invite ? `Join ${link.workspace}` : 'Choose a new password'),
+        h('p', { class: 'muted' }, invite ? `You were invited as ${link.email}. Choose a password to finish.` : `For ${link.email}. Other devices will be signed out.`),
+        invite ? field('Your name', name) : null,
+        field(invite ? 'Password' : 'New password', password, 'At least 8 characters.'),
+        err,
+        btn,
+        toSignIn
+      )
+    )
+  );
+  password.focus();
+}
+
+function renderForgot() {
+  const err = h('div', { class: 'form-error' });
+  const email = h('input', { class: 'input', type: 'email', autocomplete: 'username', required: true });
+  const btn = h('button', { class: 'btn btn-primary', type: 'submit' }, 'Send reset link');
+  const back = h(
+    'p',
+    { class: 'muted small', style: 'margin:14px 0 0;text-align:center' },
+    h(
+      'a',
+      {
+        href: '#',
+        onclick: (e) => {
+          e.preventDefault();
+          authMode = 'login';
+          renderLogin();
+        },
+      },
+      'Back to sign in'
+    )
+  );
+  const form = h(
+    'form',
+    {
+      class: 'login-card',
+      onsubmit: async (e) => {
+        e.preventDefault();
+        btn.disabled = true;
+        err.textContent = '';
+        try {
+          await api('POST', '/auth/forgot', { email: email.value });
+          form.replaceChildren(
+            h('div', { class: 'logo' }, logoSvg()),
+            h('h1', {}, 'Check your email'),
+            h('p', { class: 'muted' }, `If ${email.value} has an account, a link to choose a new password is on its way. It expires in 1 hour.`),
+            state.config.mail === 'console' ? h('p', { class: 'muted small' }, 'Development: no mail server is set, so the email was printed in the server log.') : null,
+            back
+          );
+        } catch (ex) {
+          err.textContent = ex.message;
+          btn.disabled = false;
+        }
+      },
+    },
+    h('div', { class: 'logo' }, logoSvg()),
+    h('h1', {}, 'Forgot your password?'),
+    h('p', { class: 'muted' }, 'Enter your work email and we will send you a link to choose a new one.'),
+    field('Work email', email),
+    err,
+    btn,
+    back
+  );
+  $('#app').replaceChildren(h('div', { class: 'login-wrap' }, form));
+  email.focus();
+}
+
 function renderLogin(message = '') {
+  if (authMode === 'forgot') return renderForgot();
   const signup = authMode === 'signup' && state.config.signupEnabled;
   const err = h('div', { class: 'form-error' }, message);
   const company = h('input', { class: 'input', autocomplete: 'organization', required: true, placeholder: 'Acme Ltd' });
@@ -397,6 +524,9 @@ function renderLogin(message = '') {
     field('Password', password, signup ? 'At least 8 characters.' : null),
     err,
     btn,
+    !signup && state.config.mail && state.config.mail !== 'off'
+      ? h('p', { class: 'small', style: 'margin:10px 0 0;text-align:center' }, h('a', { href: '#', onclick: switchMode('forgot') }, 'Forgot your password?'))
+      : null,
     !signup && state.config.demoAccounts?.length ? demoSignIns(err) : null,
     state.config.signupEnabled
       ? h(
@@ -491,6 +621,7 @@ function logout() {
 // ---------- boot ----------
 async function boot() {
   state.config = await api('GET', '/config').catch(() => state.config);
+  if (linkToken()) return renderLinkScreen(linkToken());
   if (!state.token) return renderLogin();
   let b;
   try {
@@ -2146,7 +2277,28 @@ async function tabTeam() {
   state.users = users;
   const name = h('input', { class: 'input', placeholder: 'Full name' });
   const email = h('input', { class: 'input', type: 'email', placeholder: 'name@company.com' });
-  const pw = h('input', { class: 'input', type: 'text', placeholder: 'Temporary password (8+ characters)', autocomplete: 'off' });
+  const pw = h('input', { class: 'input', type: 'text', placeholder: 'Leave empty to send an invite', autocomplete: 'off' });
+  // After an invite: say it was emailed, or hand the admin the link when it was not.
+  const showInvite = (u, inv) => {
+    if (inv.email_sent) return toast(`Invite sent to ${u.email}`);
+    modal({
+      title: `Invite link for ${u.name}`,
+      body: h(
+        'div',
+        {},
+        h(
+          'p',
+          { class: 'muted' },
+          inv.error
+            ? `${inv.error} Send ${u.name} this link yourself instead.`
+            : `Email is not set up on this server, so the invite was not sent. Send ${u.name} this link yourself.`
+        ),
+        copyRow('Link', inv.url),
+        h('p', { class: 'muted small' }, 'It works once and expires in 7 days. Anyone with the link can join as this person, so share it privately.')
+      ),
+      actions: [{ label: 'Done', primary: true }],
+    });
+  };
   const assignableRoles = (state.config.roles || []).filter((r) => r.key !== 'owner');
   const roleOptions = (selected) => assignableRoles.map((r) => h('option', { value: r.key, selected: r.key === selected }, r.label));
   const roleHint = h('span', { class: 'hint' });
@@ -2201,7 +2353,7 @@ async function tabTeam() {
                       roleOptions(u.role)
                     )
               ),
-              h('td', {}, u.active ? 'Active' : h('span', { class: 'muted' }, 'Deactivated')),
+              h('td', {}, !u.active ? h('span', { class: 'muted' }, 'Deactivated') : u.invited ? h('span', { class: 'pill pill-pending' }, 'Invited') : 'Active'),
               h(
                 'td',
                 { style: 'text-align:right' },
@@ -2218,8 +2370,26 @@ async function tabTeam() {
                       });
                     },
                   },
-                  'Reset password'
+                  u.invited ? 'Set password' : 'Reset password'
                 ),
+                u.invited && u.active
+                  ? h(
+                      'button',
+                      {
+                        class: 'btn btn-ghost btn-sm',
+                        onclick: async (e) => {
+                          e.currentTarget.disabled = true;
+                          try {
+                            showInvite(u, (await api('POST', `/users/${u.id}/invite`)).invite);
+                          } catch (ex) {
+                            toast(ex.message, 'error');
+                          }
+                          e.target.disabled = false;
+                        },
+                      },
+                      'Resend invite'
+                    )
+                  : null,
                 u.id !== state.user.id && u.role !== 'owner'
                   ? h(
                       'button',
@@ -2238,16 +2408,24 @@ async function tabTeam() {
       { class: 'card' },
       h('h3', {}, 'Add a team member'),
       h('div', { class: 'row' }, field('Name', name), field('Email', email)),
-      h('div', { class: 'row' }, field('Temporary password', pw), h('label', { class: 'field' }, h('span', {}, 'Role'), role, roleHint)),
+      h(
+        'div',
+        { class: 'row' },
+        field('Password (optional)', pw, 'Leave empty and they get an invite link to choose their own. Or set a temporary password (8+ characters) and share it yourself.'),
+        h('label', { class: 'field' }, h('span', {}, 'Role'), role, roleHint)
+      ),
       h(
         'button',
         {
           class: 'btn btn-primary',
           onclick: async () => {
             try {
-              state.users = await api('POST', '/users', { name: name.value, email: email.value, password: pw.value, role: role.value });
-              toast(`${name.value} added. Share the email and temporary password with them.`);
-              renderSettingsTab();
+              const added = { name: name.value.trim(), email: email.value.trim() };
+              const r = await api('POST', '/users', { ...added, password: pw.value, role: role.value });
+              state.users = r.users;
+              await renderSettingsTab();
+              if (r.invite) showInvite(added, r.invite);
+              else toast(`${added.name} added. Share the email and temporary password with them.`);
             } catch (e) {
               toast(e.message, 'error');
             }

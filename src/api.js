@@ -16,8 +16,12 @@ import {
   hashPassword,
   checkPassword,
   createWorkspace,
+  createLinkToken,
+  findLinkToken,
+  consumeLinkToken,
 } from './auth.js';
 import { emit, disconnect } from './realtime.js';
+import { mailMode, sendPasswordReset, sendInvite } from './email.js';
 import * as wa from './whatsapp.js';
 import {
   requireAccess,
@@ -56,6 +60,7 @@ function limiter(max, windowMs) {
   };
 }
 const loginLimited = limiter(10, 15 * 60_000);
+const forgotLimited = limiter(5, 60 * 60_000);
 const signupLimited = limiter(5, 60 * 60_000);
 
 // ---------- public ----------
@@ -69,6 +74,8 @@ r.get('/config', (req, res) => {
     industries: publicIndustries(),
     roles: publicRoles(),
     demoAccounts: demoLoginsEnabled() ? DEMO_ACCOUNTS : [],
+    // 'smtp': emails are sent. 'console': development, emails are printed in the server log. 'off': no email.
+    mail: mailMode(),
   });
 });
 
@@ -81,6 +88,51 @@ r.post(
     if (!u || !u.active || !(await checkPassword(String(req.body.password || ''), u.password_hash))) {
       throw httpError(401, 'Wrong email or password');
     }
+    res.json({ token: signToken(u), user: publicUser(u) });
+  })
+);
+
+// Ask for a password reset link. The answer is the same whether or not the account exists.
+r.post(
+  '/auth/forgot',
+  ah(async (req, res) => {
+    if (mailMode() === 'off') throw httpError(503, 'Password reset by email is not set up here. Ask your workspace admin to reset your password.');
+    const email = str(req.body.email, 'Email', { required: true, max: 200 });
+    if (forgotLimited(req.ip) || forgotLimited(`e|${email.toLowerCase()}`)) throw httpError(429, 'Too many requests. Try again in an hour.');
+    const u = await get('SELECT id, name, email FROM users WHERE lower(email) = lower(?) AND active', email);
+    if (u) {
+      const token = await createLinkToken(u.id, 'reset');
+      // Not awaited into the response: a slow or failing mail server must not reveal which emails exist.
+      sendPasswordReset({ to: u.email, name: u.name, url: `${appUrl(req)}/#reset/${token}` }).catch((e) => console.error('[email] reset failed:', e.message));
+    }
+    res.json({ ok: true });
+  })
+);
+
+// What a reset or invite link is for, shown before the person chooses a password.
+r.get(
+  '/auth/link/:token',
+  ah(async (req, res) => {
+    if (loginLimited(`link|${req.ip}`)) throw httpError(429, 'Too many attempts. Try again in 15 minutes.');
+    const link = await findLinkToken(req.params.token);
+    if (!link) throw httpError(404, 'This link is no longer valid. It may have expired or been used already.');
+    res.json({ kind: link.kind, name: link.user.name, email: link.user.email, workspace: link.workspace });
+  })
+);
+
+// Use a reset or invite link: choose a password and sign in.
+r.post(
+  '/auth/link',
+  ah(async (req, res) => {
+    if (loginLimited(`link|${req.ip}`)) throw httpError(429, 'Too many attempts. Try again in 15 minutes.');
+    const password = String(req.body.password || '');
+    if (password.length < 8) throw httpError(400, 'Password must be at least 8 characters');
+    const name = str(req.body.name, 'Name', { max: 80 });
+    const u = await consumeLinkToken(str(req.body.token, 'Link', { required: true, max: 200 }), { password, name });
+    if (!u) throw httpError(404, 'This link is no longer valid. It may have expired or been used already.');
+    // Other sessions of this account are signed out; tell the team list about an accepted invite.
+    disconnect({ ws: u.workspace_id, userId: u.id });
+    emit(u.workspace_id, 'users:update', await listUsers(u.workspace_id));
     res.json({ token: signToken(u), user: publicUser(u) });
   })
 );
@@ -121,7 +173,26 @@ r.use(requireAuth);
 // ---------- available without an active plan ----------
 
 const listUsers = async (ws) =>
-  (await all('SELECT id, workspace_id, name, email, role, active FROM users WHERE workspace_id = ? ORDER BY name', ws)).map(publicUser);
+  (await all('SELECT id, workspace_id, name, email, role, active, invited_at FROM users WHERE workspace_id = ? ORDER BY name', ws)).map(publicUser);
+
+/**
+ * Create an invite link for a team member and email it. Returns { email_sent, url }:
+ * the link is only handed back when it was not emailed, so the admin can pass it on.
+ */
+async function invite(req, user) {
+  const token = await createLinkToken(user.id, 'invite');
+  const url = `${appUrl(req)}/#invite/${token}`;
+  const w = await get('SELECT name FROM workspaces WHERE id = ?', req.ws);
+  let sent = false;
+  let error = null;
+  try {
+    sent = await sendInvite({ to: user.email, name: user.name, inviter: req.user.name, workspace: w.name, url });
+  } catch (e) {
+    console.error('[email] invite failed:', e.message);
+    error = 'The invite email could not be sent.';
+  }
+  return sent ? { email_sent: true } : { email_sent: false, url, error };
+}
 const templatesList = (ws) => all('SELECT * FROM templates WHERE workspace_id = ? ORDER BY name, language', ws);
 const cannedList = (ws) => all('SELECT * FROM canned WHERE workspace_id = ? ORDER BY title', ws);
 
@@ -244,23 +315,41 @@ r.post(
     const name = str(req.body.name, 'Name', { required: true, max: 80 });
     const email = str(req.body.email, 'Email', { required: true, max: 200 });
     if (!/^\S+@\S+\.\S+$/.test(email)) throw httpError(400, 'Enter a valid email');
+    // With a password the account is ready at once; without one the person gets an invite link
+    // and chooses their own password.
     const password = String(req.body.password || '');
-    if (password.length < 8) throw httpError(400, 'Password must be at least 8 characters');
+    const invited = !password;
+    if (!invited && password.length < 8) throw httpError(400, 'Password must be at least 8 characters');
     const role = ASSIGNABLE_ROLES.includes(req.body.role) ? req.body.role : 'agent';
     if (await get('SELECT id FROM users WHERE lower(email) = lower(?)', email)) throw httpError(409, 'This email is already used by another account');
-    await run(
-      'INSERT INTO users (workspace_id, name, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    const u = await get(
+      'INSERT INTO users (workspace_id, name, email, password_hash, role, invited_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id, name, email',
       req.ws,
       name,
       email,
-      await hashPassword(password),
+      // Nobody knows this password; the account opens with the invite link.
+      await hashPassword(invited ? crypto.randomBytes(32).toString('hex') : password),
       role,
+      invited ? now() : null,
       now()
     );
     await syncSeats(req.ws);
     const list = await listUsers(req.ws);
     emit(req.ws, 'users:update', list);
-    res.json(list);
+    res.json({ users: list, invite: invited ? await invite(req, u) : null });
+  })
+);
+
+// Send the invite again with a fresh link; the earlier link stops working.
+r.post(
+  '/users/:id/invite',
+  requirePerm('team'),
+  ah(async (req, res) => {
+    const u = await get('SELECT id, name, email, active, invited_at FROM users WHERE workspace_id = ? AND id = ?', req.ws, toId(req.params.id));
+    if (!u) throw httpError(404, 'User not found');
+    if (!u.invited_at) throw httpError(400, `${u.name} has already accepted the invite`);
+    if (!u.active) throw httpError(400, 'Reactivate this person before inviting them again');
+    res.json({ invite: await invite(req, u) });
   })
 );
 
@@ -284,7 +373,9 @@ r.patch(
     await run('UPDATE users SET name = ?, role = ?, active = ? WHERE id = ?', name, role, active, id);
     if (b.password) {
       if (String(b.password).length < 8) throw httpError(400, 'Password must be at least 8 characters');
-      await run('UPDATE users SET password_hash = ? WHERE id = ?', await hashPassword(String(b.password)), id);
+      // An admin-set password also settles a pending invite.
+      await run('UPDATE users SET password_hash = ?, invited_at = NULL WHERE id = ?', await hashPassword(String(b.password)), id);
+      await run("DELETE FROM auth_tokens WHERE user_id = ?", id);
     }
     if (u.active && !active) {
       // Hand their open conversations back to the team.

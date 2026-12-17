@@ -65,6 +65,7 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
 - **"No reply" follow-ups:** automatic nudges after N hours of silence, cancelled as soon as the contact answers.
 
 ### Team and SaaS
+- **Email invites and password reset.** New team members get a link to choose their own password, and anyone can reset a forgotten password from the sign-in page. Without a mail server, admins get the invite link to pass on themselves.
 - **Six roles** with fine-grained permissions (see [Roles and permissions](#roles-and-permissions)).
 - **Dashboard:** open chats, chats waiting for a reply, unassigned chats, first-response time, message volume, team workload and contacts by stage.
 - **Self-serve sign-up** with an industry starter pack and a free trial.
@@ -211,12 +212,13 @@ Packs live in [`src/industries.js`](src/industries.js). To add an industry, add 
 | Database | **PostgreSQL 17** via `pg`; hand-written SQL (no ORM), numbered migrations in `src/db.js` |
 | Authentication | JWT (`jsonwebtoken`, 7-day tokens), `bcryptjs` password hashing |
 | Encryption | Node `crypto`, AES-256-GCM for stored WhatsApp tokens and app secrets |
+| Email | SMTP through `nodemailer`: team invites and password reset |
 | Billing | **Stripe**: Checkout, customer portal and webhooks; per-seat subscription |
 | Messaging | **WhatsApp Business Cloud API** (Meta Graph API), called over HTTPS with no SDK |
 | Frontend | Plain HTML, CSS and JavaScript with no framework and no build step |
 | Packaging | Docker (`node:22-alpine`) and Docker Compose (app + Postgres) |
 
-There are only 6 runtime dependencies: `express`, `socket.io`, `pg`, `jsonwebtoken`, `bcryptjs` and `stripe`.
+There are only 7 runtime dependencies: `express`, `socket.io`, `pg`, `jsonwebtoken`, `bcryptjs`, `stripe` and `nodemailer`.
 
 ---
 
@@ -317,6 +319,8 @@ All settings come from environment variables, usually through `.env`. See [`.env
 | `DEMO_LOGINS` | | `true` / `false`. See [Demo accounts](#demo-accounts). |
 | `SIGNUP_ENABLED` | | `false` closes self-serve sign-up. Default `true`. |
 | `TRIAL_DAYS` | | Free trial length for new workspaces. Default `14`. |
+| `SMTP_URL` | email | Mail server for invites and password reset, e.g. `smtps://user:password@smtp.example.com:465`. While empty, no email is sent: in development the message is printed in the server log, and in production "Forgot your password?" is hidden and admins get invite links to share by hand. |
+| `MAIL_FROM` | email | Sender, e.g. `Team Inbox <no-reply@example.com>`. Use an address your mail provider lets you send from. |
 | `STRIPE_SECRET_KEY` | billing | Stripe secret key. Billing is off while empty, and every workspace has full access. |
 | `STRIPE_PRICE_ID` | billing | Recurring per-seat price, e.g. `price_123`. |
 | `STRIPE_WEBHOOK_SECRET` | billing | Signing secret of `https://<APP_URL>/stripe/webhook`. |
@@ -441,6 +445,7 @@ stripe listen --forward-to localhost:3000/stripe/webhook
 | --- | --- |
 | `workspaces` | Customers: name, status, webhook key and verify token, trial end, Stripe customer and subscription. |
 | `users` | Team members: workspace, name, email, password hash, role, active, platform operator flag. |
+| `auth_tokens` | Password reset and invite links: a hash of the token, its kind and expiry. |
 | `wa_accounts` | One connected WhatsApp number per workspace, with the access token and app secret **encrypted**. |
 | `contacts` | Conversations: WhatsApp ID, name, stage, tags, assignee, status, unread count, last message times. |
 | `messages` | Every message in and out: type, body, media, WhatsApp message ID, delivery status, sender (contact, user or automation). |
@@ -470,6 +475,9 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 | POST | `/auth/login` | Email and password → token |
 | POST | `/auth/signup` | Create a workspace (company, industry, name, email, password) → token |
 | POST | `/auth/demo` | Demo account → token (only when demo sign-ins are on) |
+| POST | `/auth/forgot` | Email a password reset link. Answers the same whether or not the account exists |
+| GET | `/auth/link/:token` | What a reset or invite link is for: kind, name, email, workspace |
+| POST | `/auth/link` | Use a reset or invite link: `token`, `password` (and `name` for an invite) → token |
 
 **Session and account**
 
@@ -478,7 +486,8 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 | GET | `/bootstrap` | signed in | User, workspace, team, settings, templates, quick replies, WhatsApp status |
 | POST | `/me/password` | signed in | Change own password |
 | GET | `/users` | signed in | Team members |
-| POST | `/users` | `team` | Add a member with a role |
+| POST | `/users` | `team` | Add a member with a role. Without `password` they are invited by email; the answer is `{ users, invite }` |
+| POST | `/users/:id/invite` | `team` | Send a pending invite again with a fresh link |
 | PATCH | `/users/:id` | `team` | Rename, change role, deactivate, reset password |
 
 **Conversations**
@@ -540,6 +549,7 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 - **Tenant isolation:** every query is scoped by `workspace_id`, and Socket.IO rooms are per workspace.
 - **Roles:** permissions are enforced on the server for every API call and every live event. The UI only mirrors them.
 - **Passwords** are hashed with bcrypt. Sign-in is rate-limited to 10 attempts per 15 minutes per IP and email, and sign-up to 5 per hour per IP.
+- **Reset and invite links** work once, and only a hash of each token is stored. Reset links expire after 1 hour and invites after 7 days. A password reset signs out every other session of that account. Reset requests are limited to 5 per hour per IP and per email.
 - **WhatsApp credentials** are encrypted at rest with AES-256-GCM (`ENCRYPTION_KEY`).
 - **Webhooks:** Meta webhooks are verified with the workspace's app secret, Stripe webhooks with `STRIPE_WEBHOOK_SECRET`, and Stripe events are processed only once.
 - **Headers:** `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin` and `X-Frame-Options: DENY`.
@@ -577,7 +587,7 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 
 - **Meta:** to onboard customers without them creating their own Meta app, apply to become a **Tech Provider** (business verification and app review). Then build Embedded Signup.
 - **Legal:** you process your customers' contacts' personal data on their behalf. You need terms of service, a privacy policy and a data processing agreement (DPA), and you should decide how long data is kept.
-- **Email:** sign-up confirmation, password reset and team invites need an email provider. Today admins set temporary passwords for teammates, and there is no self-service password reset.
+- **Email:** set `SMTP_URL` and `MAIL_FROM` so invites and password resets are sent. Sign-up does not confirm the email address yet.
 
 ---
 
