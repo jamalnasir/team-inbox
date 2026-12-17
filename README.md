@@ -128,7 +128,11 @@ All screenshots come from the built-in **Demo Company** workspace in demo mode, 
 
 ### Mobile
 
-<img src="docs/screenshots/mobile-chat.png" alt="Conversation on a phone-sized screen" width="320">
+On phones, or whenever the full top bar doesn't fit, it switches to a compact form. The demo and trial badges fold into one status menu, and Account and Sign out move into an avatar menu.
+
+| Conversation | Compact top bar with the Demo menu open |
+| --- | --- |
+| <img src="docs/screenshots/mobile-chat.png" alt="Conversation on a phone-sized screen" width="300"> | <img src="docs/screenshots/mobile-menu.png" alt="Compact top bar with the Demo menu open on a phone" width="300"> |
 
 ---
 

@@ -119,6 +119,31 @@ textarea.input { resize: vertical; min-height: 70px; }
 .online { display: flex; align-items: center; }
 .online .avatar { width: 26px; height: 26px; font-size: 10px; margin-left: -6px; border: 2px solid #fff; }
 .me { font-weight: 600; }
+/* Compact top bar: set by fitTopbar() in app.js when the full bar would overflow. */
+.topbar:not(.compact) .compact-only { display: none; }
+.topbar.compact .wide-only { display: none; }
+.topbar.compact .compact-only { display: inline-flex; align-items: center; }
+.topbar.compact { gap: 8px; padding: 0 10px; }
+.topbar.compact .brand-name { display: none; }
+.topbar.compact .nav button { padding: 7px 10px; }
+.topbar.compact .online .avatar:nth-child(n + 3) { display: none; }
+@media (max-width: 360px) {
+  .topbar.compact .online { display: none; }
+  .topbar.compact .nav button { padding: 7px 8px; }
+}
+.brand-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
+.topbar > * { flex-shrink: 0; }
+.topbar .brand { flex-shrink: 1; min-width: 28px; }
+.brand .logo { flex-shrink: 0; }
+.status-btn {
+  border: none; border-radius: 8px; padding: 6px 10px; font-weight: 600; font-size: 13px; cursor: pointer;
+  background: var(--warn-soft); color: var(--warn); white-space: nowrap;
+}
+.status-btn.status-calm { background: #eef4ff; color: #2952cc; }
+.user-btn { border: none; background: none; padding: 0; cursor: pointer; border-radius: 50%; }
+.user-btn .avatar { width: 32px; height: 32px; font-size: 12px; }
+.popover-note { padding: 8px 10px; font-size: 13px; color: var(--muted); line-height: 1.4; }
+.popover-note strong { color: var(--text); }
 
 /* ---------- avatars ---------- */
 .avatar {
@@ -326,7 +351,6 @@ ol.steps { padding-left: 20px; line-height: 1.7; margin: 0; }
   .inbox:not(.show-chat) .chat-pane { display: none; }
   .back-btn { display: inline-grid; }
   .timeline { padding: 12px; }
-  .demo-badge span, .me { display: none; }
   .settings { grid-template-columns: 1fr; }
   .settings-nav { flex-direction: row; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--line); }
   .settings-body { padding: 16px; }

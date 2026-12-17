@@ -226,20 +226,38 @@ function confirmModal(title, text, label = 'Confirm', danger = true) {
 }
 
 let popoverEl = null;
+let popoverAnchor = null;
 function closePopover() {
   popoverEl?.remove();
   popoverEl = null;
+  popoverAnchor = null;
 }
-function openPopover(anchor, content) {
+/** Popover above the anchor (composer menus), or with { below: true } a right-aligned menu under it (top bar). */
+function openPopover(anchor, content, { below = false } = {}) {
   closePopover();
   const r = anchor.getBoundingClientRect();
-  popoverEl = h('div', { class: 'popover' }, content);
-  popoverEl.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 350)) + 'px';
-  popoverEl.style.bottom = window.innerHeight - r.top + 6 + 'px';
+  popoverEl = h('div', { class: below ? 'popover popover-menu' : 'popover' }, content);
+  popoverAnchor = anchor;
+  if (below) {
+    // Right-aligned to the anchor, but always fully on screen.
+    const w = Math.min(260, window.innerWidth - 16);
+    popoverEl.style.width = w + 'px';
+    popoverEl.style.top = r.bottom + 6 + 'px';
+    popoverEl.style.left = Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8)) + 'px';
+  } else {
+    popoverEl.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 350)) + 'px';
+    popoverEl.style.bottom = window.innerHeight - r.top + 6 + 'px';
+  }
   document.body.append(popoverEl);
 }
+/** Click handler for a button that opens and closes the same menu. */
+const togglePopover = (build) => (e) => {
+  const anchor = e.currentTarget;
+  if (popoverEl && popoverAnchor === anchor) return closePopover();
+  openPopover(anchor, build(), { below: true });
+};
 document.addEventListener('mousedown', (e) => {
-  if (popoverEl && !popoverEl.contains(e.target)) closePopover();
+  if (popoverEl && !popoverEl.contains(e.target) && !popoverAnchor?.contains(e.target)) closePopover();
 });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
@@ -576,24 +594,24 @@ function renderShell() {
   renderTopbar();
 }
 
-function planBadge() {
+/** Trial / payment status for the top bar, or null when there is nothing to show. */
+function planStatus() {
   const a = state.workspace?.access;
   if (!a || !a.billingEnabled) return null;
-  const goBilling = () => {
+  const go = () => {
     state.settingsTab = 'billing';
     showSettings(true);
   };
   if (a.reason === 'trial') {
-    return h(
-      'div',
-      { class: `demo-badge ${a.trialDaysLeft <= 3 ? '' : 'trial-badge'}` },
-      h('span', {}, `Trial: ${a.trialDaysLeft} day${a.trialDaysLeft === 1 ? '' : 's'} left`),
-      can('billing') ? h('button', { class: 'btn btn-sm', onclick: goBilling }, 'Choose plan') : null
-    );
+    return {
+      text: `Trial: ${a.trialDaysLeft} day${a.trialDaysLeft === 1 ? '' : 's'} left`,
+      short: `Trial ${a.trialDaysLeft}d`,
+      calm: a.trialDaysLeft > 3,
+      action: can('billing') ? 'Choose plan' : null,
+      go,
+    };
   }
-  if (a.reason === 'past_due') {
-    return h('div', { class: 'demo-badge' }, h('span', {}, 'Payment failed'), can('billing') ? h('button', { class: 'btn btn-sm', onclick: goBilling }, 'Update card') : null);
-  }
+  if (a.reason === 'past_due') return { text: 'Payment failed', short: 'Billing', calm: false, action: can('billing') ? 'Update card' : null, go };
   return null;
 }
 
@@ -602,34 +620,81 @@ function renderTopbar() {
   if (!top) return;
   const nav = (view, label) =>
     h('button', { class: state.view === view ? 'active' : '', onclick: () => (view === 'inbox' ? showInbox() : showSettings()) }, label);
+  const demo = hasAccess() && state.whatsapp.mock;
+  const simulate = () => (closePopover(), openSimulator());
+  const connect = () => (closePopover(), (state.settingsTab = 'setup'), showSettings(true));
+  const plan = planStatus();
+  // When the bar doesn't fit (phones, or many badges), it goes compact: the demo and plan badges fold into
+  // one "status" menu and the account links into an avatar menu. See fitTopbar().
+  const menuItem = (label, sub, onclick) => h('button', { class: 'popover-item', onclick }, h('strong', {}, label), sub ? h('span', {}, sub) : null);
+  const statusMenu = () => [
+    demo ? h('div', { class: 'popover-note' }, 'Demo mode: no WhatsApp number connected yet. Nothing is sent to real phones.') : null,
+    demo && can('inbox.reply') ? menuItem('Simulate message', 'Try an incoming WhatsApp message', simulate) : null,
+    demo && can('settings') ? menuItem('Connect WhatsApp', 'Use your real company number', connect) : null,
+    plan ? h('div', { class: 'popover-note' }, plan.text) : null,
+    plan?.action ? menuItem(plan.action, null, () => (closePopover(), plan.go())) : null,
+  ];
+  const userMenu = () => [
+    h('div', { class: 'popover-note' }, h('strong', {}, state.user.name), h('br'), `${roleLabel(state.user.role)} · ${state.workspace?.name || ''}`),
+    menuItem('Account', null, () => (closePopover(), openAccount())),
+    menuItem('Sign out', null, () => (closePopover(), logout())),
+  ];
   top.replaceChildren(
     ...[
-      h('div', { class: 'brand' }, h('div', { class: 'logo' }, logoSvg()), state.workspace?.name || appName()),
+      h('div', { class: 'brand' }, h('div', { class: 'logo' }, logoSvg()), h('span', { class: 'brand-name' }, state.workspace?.name || appName())),
       hasAccess() ? h('nav', { class: 'nav' }, nav('inbox', 'Inbox'), nav('settings', MANAGE_PERMS.some(can) ? 'Settings' : 'Library')) : null,
-      hasAccess() && state.whatsapp.mock
+      demo
         ? h(
             'div',
-            { class: 'demo-badge', title: 'No WhatsApp number connected yet. Nothing is sent to real phones.' },
+            { class: 'demo-badge wide-only', title: 'No WhatsApp number connected yet. Nothing is sent to real phones.' },
             h('span', {}, 'Demo mode'),
             can('inbox.reply') ? h('button', { class: 'btn btn-sm', onclick: () => openSimulator() }, 'Simulate message') : null,
-            can('settings')
-              ? h('button', { class: 'btn btn-sm btn-primary', onclick: () => ((state.settingsTab = 'setup'), showSettings(true)) }, 'Connect WhatsApp')
-              : null
+            can('settings') ? h('button', { class: 'btn btn-sm btn-primary', onclick: connect }, 'Connect WhatsApp') : null
           )
         : null,
-      planBadge(),
+      plan
+        ? h(
+            'div',
+            { class: `demo-badge wide-only ${plan.calm ? 'trial-badge' : ''}` },
+            h('span', {}, plan.text),
+            plan.action ? h('button', { class: 'btn btn-sm', onclick: plan.go }, plan.action) : null
+          )
+        : null,
       h(
         'div',
         { class: 'topbar-right' },
         h('div', { class: 'online', id: 'online', title: 'Online now' }),
-        h('span', { class: 'me' }, state.user.name),
-        h('button', { class: 'btn btn-ghost btn-sm', onclick: openAccount }, 'Account'),
-        h('button', { class: 'btn btn-ghost btn-sm', onclick: logout }, 'Sign out')
+        demo || plan
+          ? h(
+              'button',
+              { class: `status-btn compact-only ${plan && !demo && plan.calm ? 'status-calm' : ''}`, 'aria-haspopup': 'menu', onclick: togglePopover(statusMenu) },
+              demo ? 'Demo' : plan.short,
+              ' ▾'
+            )
+          : null,
+        h('span', { class: 'me wide-only' }, state.user.name),
+        h('button', { class: 'btn btn-ghost btn-sm wide-only', onclick: openAccount }, 'Account'),
+        h('button', { class: 'btn btn-ghost btn-sm wide-only', onclick: logout }, 'Sign out'),
+        h(
+          'button',
+          { class: 'user-btn compact-only', title: 'Account', 'aria-haspopup': 'menu', onclick: togglePopover(userMenu) },
+          userAvatar(state.user)
+        )
       ),
     ].filter(Boolean)
   );
   renderOnline();
+  fitTopbar();
 }
+
+/** Switch the top bar to its compact form whenever the full form would overflow. */
+function fitTopbar() {
+  const top = $('#topbar');
+  if (!top) return;
+  top.classList.remove('compact');
+  if (top.scrollWidth > top.clientWidth + 1 || window.innerWidth <= 760) top.classList.add('compact');
+}
+window.addEventListener('resize', debounce(() => (closePopover(), fitTopbar()), 100));
 
 /** Shown to team members when the workspace has no active plan or is suspended. */
 function renderLocked() {
