@@ -308,6 +308,15 @@ textarea.input { resize: vertical; min-height: 70px; }
 .bc-stat strong { font-size: 20px; color: var(--text); }
 .form-section { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 14px 0 8px; padding-top: 12px; border-top: 1px solid var(--line); }
 .hook-url { overflow-wrap: anywhere; }
+.chat-empty-inner { width: 100%; max-width: 520px; }
+.onboarding { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; margin-bottom: 28px; text-align: left; color: var(--text); }
+.onb-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.onb-bar { height: 6px; background: var(--line); border-radius: 999px; overflow: hidden; margin: 10px 0 6px; }
+.onb-bar div { height: 100%; background: var(--primary); transition: width 0.3s; }
+.onb-step { display: flex; gap: 12px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line-soft); }
+.onb-check { width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--line-strong); display: grid; place-items: center; font-size: 12px; flex-shrink: 0; color: var(--on-primary); }
+.onb-step.done .onb-check { background: var(--primary); border-color: var(--primary); }
+.onb-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .field-defs { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; max-width: 460px; }
 .field-def { display: flex; gap: 8px; align-items: center; }
 .row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }

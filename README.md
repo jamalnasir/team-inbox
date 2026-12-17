@@ -96,6 +96,7 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
   - Per team member: messages sent, replies to waiting contacts, typical response time and conversations closed.
   - Contacts by stage.
 - **Self-serve sign-up** with an industry starter pack and a free trial.
+- **Get-started checklist** for new workspaces: try a test message, set working hours, invite the team, connect a number. Each step ticks itself off, and admins can hide the list.
 - **Demo mode:** a "Simulate message" button lets new workspaces try everything before connecting a number.
 - **Stripe billing** per active seat, with trial, customer portal and automatic seat sync.
 - **Platform operator panel** to see all workspaces, extend trials and suspend accounts.
@@ -580,6 +581,8 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 | POST / PUT / DELETE | `/templates`, `/templates/:id` | `templates` | Manage templates |
 | POST | `/templates/sync` | `templates` | Sync from Meta |
 | POST / PUT / DELETE | `/canned`, `/canned/:id` | `canned` | Manage quick replies |
+| GET | `/onboarding` | `settings` | Which get-started steps are done, and whether the checklist was hidden |
+| POST | `/onboarding/dismiss` | `settings` | Hide the checklist for the workspace |
 | GET | `/stats` | `reports` | Dashboard numbers. `days` (default 7, max 365) sets the period for `range`: totals, the period before, a daily series and per-member figures |
 
 **Billing and platform**

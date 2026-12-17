@@ -553,6 +553,37 @@ async function afterAgentSend(ws, contactId, user) {
   await pushContact(ws, contactId);
 }
 
+// ----- getting started -----
+
+// Where a new workspace stands on the first steps. Each one is worked out from what exists,
+// so it ticks itself off however the step was done.
+r.get(
+  '/onboarding',
+  requirePerm('settings'),
+  ah(async (req, res) => {
+    const ws = req.ws;
+    const has = async (sql, ...p) => !!(await get(sql, ws, ...p));
+    res.json({
+      dismissed: !!(await getSetting(ws, 'onboarding_dismissed', false)),
+      steps: [
+        { key: 'try', done: await has('SELECT 1 FROM contacts WHERE workspace_id = ? LIMIT 1') },
+        { key: 'hours', done: await has("SELECT 1 FROM settings WHERE workspace_id = ? AND key = 'business_hours'") },
+        { key: 'team', done: await has('SELECT 1 FROM users WHERE workspace_id = ? AND active AND id <> ? LIMIT 1', req.user.id) },
+        { key: 'whatsapp', done: !!(await wa.getAccount(ws)) },
+      ],
+    });
+  })
+);
+
+r.post(
+  '/onboarding/dismiss',
+  requirePerm('settings'),
+  ah(async (req, res) => {
+    await setSetting(req.ws, 'onboarding_dismissed', true);
+    res.json({ ok: true });
+  })
+);
+
 // ----- integrations: API keys and outgoing webhooks -----
 
 r.get(

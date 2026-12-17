@@ -859,6 +859,7 @@ function connectSocket() {
     if (state.detail) renderChatHead();
   });
   socket.on('contact:update', (c) => {
+    refreshOnboarding();
     const i = state.contacts.findIndex((x) => x.id === c.id);
     if (i >= 0) state.contacts[i] = c;
     if (state.detail?.contact.id === c.id) {
@@ -1225,13 +1226,82 @@ function renderInbox() {
   return h('div', { class: `inbox ${state.current ? 'show-chat' : ''}`, id: 'inbox' }, listPane, chat, side);
 }
 
-const chatEmpty = () =>
+// ----- getting started -----
+const ONBOARDING_STEPS = {
+  try: ['Try it with a test message', 'See how a WhatsApp message arrives, gets assigned and answered. Nothing is sent to a real phone.', 'Simulate a message', () => openSimulator()],
+  hours: ['Set your working hours', 'Used for the after-hours reply and the response-time target. Check the welcome message while you are there.', 'Open automation', () => goSettings('automation')],
+  team: ['Invite your team', 'Add the people who will answer, each with a role.', 'Open team', () => goSettings('team')],
+  whatsapp: ['Connect your WhatsApp number', 'Link your own WhatsApp Business number, so real messages arrive here.', 'Connect', () => goSettings('setup')],
+};
+function goSettings(tab) {
+  state.settingsTab = tab;
+  showSettings(true);
+}
+
+/** The get-started card for workspace admins, shown until every step is done or it is hidden. */
+async function loadOnboarding() {
+  const slot = $('#onboarding');
+  if (!slot || !can('settings')) return;
+  let d;
+  try {
+    d = await api('GET', '/onboarding');
+  } catch {
+    return;
+  }
+  if (!slot.isConnected) return;
+  const steps = d.steps.filter((s) => ONBOARDING_STEPS[s.key] && (s.key !== 'team' || can('team')));
+  const done = steps.filter((s) => s.done).length;
+  if (d.dismissed || done === steps.length) return slot.replaceChildren();
+  const next = steps.find((s) => !s.done);
+  slot.replaceChildren(
+    h(
+      'div',
+      { class: 'onboarding' },
+      h(
+        'div',
+        { class: 'onb-head' },
+        h('div', {}, h('h3', {}, 'Get set up'), h('div', { class: 'muted small' }, `${done} of ${steps.length} done`)),
+        h(
+          'button',
+          {
+            class: 'btn btn-ghost btn-sm',
+            title: 'Hide this checklist for everyone. Everything stays available under Settings.',
+            onclick: async () => {
+              await api('POST', '/onboarding/dismiss').catch((e) => toast(e.message, 'error'));
+              slot.replaceChildren();
+            },
+          },
+          'Hide'
+        )
+      ),
+      h('div', { class: 'onb-bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(steps.length), 'aria-valuenow': String(done) }, h('div', { style: `width:${(done / steps.length) * 100}%` })),
+      steps.map((s) => {
+        const [title, text, label, go] = ONBOARDING_STEPS[s.key];
+        return h(
+          'div',
+          { class: `onb-step ${s.done ? 'done' : ''}` },
+          h('span', { class: 'onb-check', 'aria-hidden': 'true' }, s.done ? '✓' : ''),
+          h('div', { class: 'onb-text' }, h('strong', {}, title, s.done ? h('span', { class: 'muted' }, ' · done') : null), s.done ? null : h('span', { class: 'muted small' }, text)),
+          s.done ? null : h('button', { class: `btn btn-sm ${s === next ? 'btn-primary' : ''}`, onclick: go }, label)
+        );
+      })
+    )
+  );
+}
+const refreshOnboarding = debounce(() => loadOnboarding(), 600);
+
+const chatEmpty = () => {
+  setTimeout(loadOnboarding);
+  return chatEmptyBody();
+};
+const chatEmptyBody = () =>
   h(
     'div',
     { class: 'chat-empty' },
     h(
       'div',
-      {},
+      { class: 'chat-empty-inner' },
+      h('div', { id: 'onboarding' }),
       h('h3', {}, 'Pick a conversation'),
       h('div', {}, 'Everyone who messages your WhatsApp number shows up here for the whole team.'),
       state.whatsapp.mock && can('inbox.reply') ? h('div', { style: 'margin-top:14px' }, h('button', { class: 'btn btn-primary', onclick: () => openSimulator() }, 'Simulate an incoming message')) : null
