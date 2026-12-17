@@ -1530,7 +1530,83 @@ r.get(
     );
     const stages = await all('SELECT stage, COUNT(*) AS n FROM contacts WHERE workspace_id = ? GROUP BY stage', ws);
     const pendingFollowups = (await get("SELECT COUNT(*) AS n FROM followups WHERE workspace_id = ? AND status = 'pending'", ws)).n;
-    res.json({ totals, traffic, firstResponse, team, stages, pendingFollowups });
+
+    // ----- the chosen period: the last N days, counted in the workspace's time zone -----
+    const days = pageSize(req.query.days, 7, 365);
+    const tz = (await getSetting(ws, 'business_hours')).timezone || 'UTC';
+    const { from } = await get(
+      `SELECT (EXTRACT(EPOCH FROM (((now() AT TIME ZONE ?)::date - (?::int - 1))::timestamp AT TIME ZONE ?)) * 1000)::bigint AS "from"`,
+      tz,
+      days,
+      tz
+    );
+    const to = now();
+    const prevFrom = from - days * 86400_000;
+
+    // A "response" is a team member's reply to a waiting contact: from the contact's first
+    // unanswered message to that reply. Clock time, not working hours.
+    const RESPONSES = `
+      WITH m AS (
+        SELECT contact_id, created_at, user_id, direction, sender_type,
+          COALESCE(SUM((sender_type = 'user')::int) OVER (PARTITION BY contact_id ORDER BY created_at, id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS g
+        FROM messages WHERE workspace_id = ? AND created_at >= ? AND (direction = 'in' OR sender_type = 'user')
+      ),
+      waits AS (SELECT contact_id, g, MIN(created_at) AS started FROM m WHERE direction = 'in' GROUP BY contact_id, g),
+      r AS (
+        SELECT m.user_id, m.created_at - w.started AS ms FROM m JOIN waits w ON w.contact_id = m.contact_id AND w.g = m.g
+        WHERE m.sender_type = 'user' AND m.created_at >= ? AND m.created_at < ?
+      )`;
+    const LOOKBACK = 30 * 86400_000; // how far before the period a wait may have started
+    const period = async (a, b) => ({
+      ...(await get(
+        `SELECT COUNT(*) FILTER (WHERE direction = 'in')::int AS received,
+                COUNT(*) FILTER (WHERE direction = 'out' AND sender_type = 'user')::int AS sent,
+                COUNT(*) FILTER (WHERE direction = 'out' AND sender_type = 'automation')::int AS automated,
+                COUNT(*) FILTER (WHERE status = 'failed')::int AS failed
+         FROM messages WHERE workspace_id = ? AND created_at >= ? AND created_at < ?`,
+        ws, a, b
+      )),
+      new_contacts: (await get('SELECT COUNT(*)::int AS n FROM contacts WHERE workspace_id = ? AND created_at >= ? AND created_at < ?', ws, a, b)).n,
+      closed: (await get("SELECT COUNT(*)::int AS n FROM events WHERE workspace_id = ? AND type = 'closed' AND created_at >= ? AND created_at < ?", ws, a, b)).n,
+      ...(await get(
+        `${RESPONSES} SELECT COUNT(*)::int AS responses, (PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ms))::float8 AS response_median_ms FROM r`,
+        ws, a - LOOKBACK, a, b
+      )),
+    });
+    const series = await all(
+      `WITH d AS (
+         SELECT generate_series((now() AT TIME ZONE ?)::date - (?::int - 1), (now() AT TIME ZONE ?)::date, interval '1 day')::date AS day
+       ), x AS (
+         SELECT (to_timestamp(created_at / 1000.0) AT TIME ZONE ?)::date AS day,
+           COUNT(*) FILTER (WHERE direction = 'in')::int AS received,
+           COUNT(*) FILTER (WHERE direction = 'out' AND sender_type = 'user')::int AS sent,
+           COUNT(*) FILTER (WHERE direction = 'out' AND sender_type = 'automation')::int AS automated
+         FROM messages WHERE workspace_id = ? AND created_at >= ? GROUP BY 1
+       )
+       SELECT to_char(d.day, 'YYYY-MM-DD') AS day, COALESCE(x.received, 0) AS received, COALESCE(x.sent, 0) AS sent, COALESCE(x.automated, 0) AS automated
+       FROM d LEFT JOIN x USING (day) ORDER BY d.day`,
+      tz, days, tz, tz, ws, from
+    );
+    const agents = await all(
+      `${RESPONSES}
+       SELECT u.id,
+         (SELECT COUNT(*)::int FROM messages s WHERE s.user_id = u.id AND s.sender_type = 'user' AND s.created_at >= ? AND s.created_at < ?) AS sent,
+         (SELECT COUNT(*)::int FROM events e WHERE e.user_id = u.id AND e.type = 'closed' AND e.created_at >= ? AND e.created_at < ?) AS closed,
+         (SELECT COUNT(*)::int FROM r WHERE r.user_id = u.id) AS responses,
+         (SELECT (PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ms))::float8 FROM r WHERE r.user_id = u.id) AS response_median_ms
+       FROM users u WHERE u.workspace_id = ?`,
+      ws, from - LOOKBACK, from, to, from, to, from, to, ws
+    );
+    const byId = new Map(agents.map((a) => [a.id, a]));
+    res.json({
+      totals,
+      traffic,
+      firstResponse,
+      team: team.map((u) => ({ ...u, period: byId.get(u.id) })),
+      stages,
+      pendingFollowups,
+      range: { days, timezone: tz, from, to, current: await period(from, to), previous: await period(prevFrom, from), series },
+    });
   })
 );
 

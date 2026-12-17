@@ -86,7 +86,12 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
 ### Team and SaaS
 - **Email invites and password reset.** New team members get a link to choose their own password, and anyone can reset a forgotten password from the sign-in page. Without a mail server, admins get the invite link to pass on themselves.
 - **Six roles** with fine-grained permissions (see [Roles and permissions](#roles-and-permissions)).
-- **Dashboard:** open chats, chats waiting for a reply, unassigned chats, first-response time, message volume, team workload and contacts by stage.
+- **Dashboard:**
+  - Right now: open chats, chats waiting for a reply, chats over the response target, unassigned chats and pending follow-ups.
+  - Over 7, 30 or 90 days: messages received and sent, new contacts, typical response time, conversations closed and failed deliveries, each compared with the period before.
+  - A chart of messages per day (received, sent by the team, automated), with a table view and CSV download.
+  - Per team member: messages sent, replies to waiting contacts, typical response time and conversations closed.
+  - Contacts by stage.
 - **Self-serve sign-up** with an industry starter pack and a free trial.
 - **Demo mode:** a "Simulate message" button lets new workspaces try everything before connecting a number.
 - **Stripe billing** per active seat, with trial, customer portal and automatic seat sync.
@@ -572,7 +577,7 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 | POST / PUT / DELETE | `/templates`, `/templates/:id` | `templates` | Manage templates |
 | POST | `/templates/sync` | `templates` | Sync from Meta |
 | POST / PUT / DELETE | `/canned`, `/canned/:id` | `canned` | Manage quick replies |
-| GET | `/stats` | `reports` | Dashboard numbers |
+| GET | `/stats` | `reports` | Dashboard numbers. `days` (default 7, max 365) sets the period for `range`: totals, the period before, a daily series and per-member figures |
 
 **Billing and platform**
 

@@ -2359,12 +2359,129 @@ async function renderSettingsTab() {
   }
 }
 
+let dashDays = 7;
+
+/**
+ * Line chart of a few daily series, drawn as SVG. Series colors come from the --series-N
+ * variables on .viz-root. Hovering shows a crosshair and a tooltip with every series' value.
+ */
+function lineChart(days, series) {
+  const W = 720, H = 240, L = 36, R = 12, T = 12, B = 26;
+  const max = Math.max(1, ...series.flatMap((x) => x.values));
+  // A round top value and four steps for the grid.
+  const step = [1, 2, 5, 10].map((m) => m * 10 ** Math.floor(Math.log10(max / 4 || 1))).find((v) => v * 4 >= max) || Math.ceil(max / 4);
+  const top = Math.max(step * 4, 4);
+  const x = (i) => L + (days.length === 1 ? (W - L - R) / 2 : (i * (W - L - R)) / (days.length - 1));
+  const y = (v) => T + (H - T - B) * (1 - v / top);
+  const short = (d) => new Date(d + 'T12:00:00').toLocaleDateString([], { month: 'short', day: 'numeric' });
+  const every = Math.ceil(days.length / 7);
+  const grid = [0, 1, 2, 3, 4]
+    .map((k) => {
+      const v = (top / 4) * k;
+      return '<line class="viz-grid" x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '"/><text class="viz-tick" x="' + (L - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + v + '</text>';
+    })
+    .join('');
+  const ticks = days
+    .map((d, i) => ((days.length - 1 - i) % every === 0 ? '<text class="viz-tick" x="' + x(i) + '" y="' + (H - 6) + '" text-anchor="' + (i === days.length - 1 && days.length > 1 ? 'end' : 'middle') + '">' + short(d) + '</text>' : ''))
+    .join('');
+  const lines = series
+    .map((sr, n) => '<polyline class="viz-line" style="stroke:var(--series-' + (n + 1) + ')" points="' + sr.values.map((v, i) => x(i) + ',' + y(v)).join(' ') + '"/>')
+    .join('');
+  const dots = series.map((sr, n) => '<circle class="viz-dot" r="4" style="fill:var(--series-' + (n + 1) + ')" visibility="hidden"/>').join('');
+  const wrap = h('div', { class: 'viz-root viz-chart' });
+  wrap.innerHTML =
+    '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Messages per day">' + grid + ticks +
+    '<line class="viz-cross" y1="' + T + '" y2="' + (H - B) + '" visibility="hidden"/>' + lines + dots + '</svg>';
+  const svg = wrap.querySelector('svg');
+  const cross = svg.querySelector('.viz-cross');
+  const dotEls = [...svg.querySelectorAll('.viz-dot')];
+  const tip = h('div', { class: 'viz-tip hidden' });
+  wrap.append(tip);
+  const hide = () => {
+    tip.classList.add('hidden');
+    cross.setAttribute('visibility', 'hidden');
+    dotEls.forEach((d) => d.setAttribute('visibility', 'hidden'));
+  };
+  const show = (clientX) => {
+    const box = svg.getBoundingClientRect();
+    const px = ((clientX - box.left) / box.width) * W;
+    const i = Math.max(0, Math.min(days.length - 1, Math.round(((px - L) / (W - L - R)) * (days.length - 1))));
+    cross.setAttribute('x1', x(i));
+    cross.setAttribute('x2', x(i));
+    cross.setAttribute('visibility', 'visible');
+    dotEls.forEach((d, n) => {
+      d.setAttribute('cx', x(i));
+      d.setAttribute('cy', y(series[n].values[i]));
+      d.setAttribute('visibility', 'visible');
+    });
+    tip.replaceChildren(
+      h('strong', {}, new Date(days[i] + 'T12:00:00').toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })),
+      ...series.map((sr, n) => h('div', { class: 'viz-tip-row' }, h('span', { class: 'viz-key', style: 'background:var(--series-' + (n + 1) + ')' }), h('span', {}, sr.name), h('b', {}, String(sr.values[i]))))
+    );
+    tip.classList.remove('hidden');
+    const left = (x(i) / W) * box.width;
+    tip.style.left = Math.max(0, Math.min(box.width - tip.offsetWidth, left > box.width / 2 ? left - tip.offsetWidth - 12 : left + 12)) + 'px';
+  };
+  svg.addEventListener('mousemove', (e) => show(e.clientX));
+  svg.addEventListener('mouseleave', hide);
+  svg.addEventListener('touchstart', (e) => show(e.touches[0].clientX), { passive: true });
+  return h(
+    'div',
+    {},
+    h('div', { class: 'viz-root viz-legend' }, series.map((sr, n) => h('span', {}, h('span', { class: 'viz-key', style: 'background:var(--series-' + (n + 1) + ')' }), sr.name))),
+    wrap
+  );
+}
+
 async function tabDashboard() {
-  const s = await api('GET', '/stats');
-  const stat = (label, value) => h('div', { class: 'stat' }, h('div', { class: 'l' }, label), h('div', { class: 'v' }, value));
+  const s = await api('GET', '/stats?days=' + dashDays);
+  const r = s.range;
+  const rangeLabel = dashDays === 1 ? 'today' : 'last ' + dashDays + ' days';
+  const stat = (label, value, note) => h('div', { class: 'stat' }, h('div', { class: 'l' }, label), h('div', { class: 'v' }, value), note ? h('div', { class: 'stat-note' }, note) : null);
+  // Change against the period just before, as plain text: more or fewer is not good or bad by itself.
+  const change = (now, before) => {
+    if (now == null || before == null || !before) return 'No earlier data to compare';
+    const pct = Math.round(((now - before) / before) * 100);
+    return (pct > 0 ? '▲ ' + pct + '%' : pct < 0 ? '▼ ' + Math.abs(pct) + '%' : 'No change') + ' vs the ' + (dashDays === 1 ? 'day' : dashDays + ' days') + ' before';
+  };
+  const cur = r.current;
+  const prev = r.previous;
+  const pick = h(
+    'div',
+    { class: 'seg', role: 'group', 'aria-label': 'Period' },
+    [
+      [7, '7 days'],
+      [30, '30 days'],
+      [90, '90 days'],
+    ].map(([d, label]) =>
+      h(
+        'button',
+        {
+          class: dashDays === d ? 'active' : '',
+          onclick: () => {
+            dashDays = d;
+            renderSettingsTab();
+          },
+        },
+        label
+      )
+    )
+  );
+  const series = [
+    { name: 'Received', values: r.series.map((d) => d.received) },
+    { name: 'Sent by team', values: r.series.map((d) => d.sent) },
+    { name: 'Automated', values: r.series.map((d) => d.automated) },
+  ];
+  const days = r.series.map((d) => d.day);
+  const exportCsv = () => {
+    const rows = [['Day', 'Received', 'Sent by team', 'Automated'], ...r.series.map((d) => [d.day, d.received, d.sent, d.automated])];
+    downloadBlob(new Blob([rows.map((x) => x.join(',')).join('\r\n') + '\r\n'], { type: 'text/csv' }), 'messages-' + days[0] + '-to-' + days[days.length - 1] + '.csv');
+  };
+  const stageMax = Math.max(1, ...s.stages.map((x) => x.n));
   return [
     h('h2', {}, 'Dashboard'),
     h('p', { class: 'muted' }, 'How the team is keeping up with conversations.'),
+    h('h3', { class: 'dash-h' }, 'Right now'),
     h(
       'div',
       { class: 'stats' },
@@ -2372,44 +2489,77 @@ async function tabDashboard() {
       stat('Waiting for reply', s.totals.awaiting_reply),
       state.settings.sla_minutes > 0 ? stat('Over response target', s.totals.overdue) : null,
       stat('Unassigned', s.totals.unassigned),
-      stat('New contacts (7 days)', s.totals.new_7d),
-      stat('Avg first response (7d)', fmtDuration(s.firstResponse.avg_ms)),
-      stat('Received (24h)', s.traffic.received_24h),
-      stat('Sent by team (24h)', s.traffic.sent_24h),
-      stat('Automated (24h)', s.traffic.automated_24h),
-      stat('Failed (24h)', s.traffic.failed_24h),
       stat('Pending follow-ups', s.pendingFollowups)
+    ),
+    h('div', { class: 'dash-range' }, h('h3', { class: 'dash-h' }, 'Over time'), pick),
+    h(
+      'div',
+      { class: 'stats' },
+      stat('Messages received', cur.received, change(cur.received, prev.received)),
+      stat('Sent by team', cur.sent, change(cur.sent, prev.sent)),
+      stat('New contacts', cur.new_contacts, change(cur.new_contacts, prev.new_contacts)),
+      stat('Typical response time', cur.responses ? fmtDuration(cur.response_median_ms) : '—', cur.responses ? change(cur.response_median_ms, prev.response_median_ms) : 'No replies in this period'),
+      stat('Conversations closed', cur.closed, change(cur.closed, prev.closed)),
+      stat('Not delivered', cur.failed, change(cur.failed, prev.failed))
     ),
     h(
       'div',
       { class: 'card' },
-      h('h3', {}, 'Team workload'),
+      h('div', { class: 'card-head' }, h('h3', {}, 'Messages per day, ' + rangeLabel), h('button', { class: 'btn btn-ghost btn-sm', onclick: exportCsv }, 'Download CSV')),
+      lineChart(days, series),
+      h(
+        'details',
+        { class: 'viz-table' },
+        h('summary', {}, 'Show as a table'),
+        h(
+          'table',
+          { class: 'table' },
+          h('thead', {}, h('tr', {}, h('th', {}, 'Day'), series.map((x) => h('th', {}, x.name)))),
+          h('tbody', {}, r.series.map((d) => h('tr', {}, h('td', {}, d.day), h('td', {}, d.received), h('td', {}, d.sent), h('td', {}, d.automated))))
+        )
+      ),
+      h('p', { class: 'muted small', style: 'margin-bottom:0' }, 'Days are counted in ' + r.timezone + ', the time zone of your working hours.')
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, 'Team, ' + rangeLabel),
       h(
         'table',
         { class: 'table' },
-        h('thead', {}, h('tr', {}, h('th', {}, 'Team member'), h('th', {}, 'Open chats'), h('th', {}, 'Waiting for reply'), h('th', {}, 'Messages sent (7d)'))),
+        h(
+          'thead',
+          {},
+          h('tr', {}, h('th', {}, 'Team member'), h('th', {}, 'Open now'), h('th', {}, 'Waiting now'), h('th', {}, 'Messages sent'), h('th', {}, 'Replies to waiting contacts'), h('th', {}, 'Typical response time'), h('th', {}, 'Closed'))
+        ),
         h(
           'tbody',
           {},
           s.team.map((u) =>
-            h('tr', {}, h('td', {}, u.name, u.active ? '' : ' (inactive)'), h('td', {}, u.open_chats), h('td', {}, u.awaiting_reply), h('td', {}, u.sent_7d))
+            h(
+              'tr',
+              {},
+              h('td', {}, u.name, u.active ? '' : ' (inactive)'),
+              h('td', {}, u.open_chats),
+              h('td', {}, u.awaiting_reply),
+              h('td', {}, u.period?.sent ?? 0),
+              h('td', {}, u.period?.responses ?? 0),
+              h('td', {}, u.period?.responses ? fmtDuration(u.period.response_median_ms) : '—'),
+              h('td', {}, u.period?.closed ?? 0)
+            )
           )
         )
-      )
+      ),
+      h('p', { class: 'muted small', style: 'margin-bottom:0' }, 'Response time runs from a contact\'s first unanswered message to the reply from a team member, in clock time. "Typical" is the median: half of the replies were faster.')
     ),
     h(
       'div',
-      { class: 'card' },
+      { class: 'card viz-root' },
       h('h3', {}, 'Contacts by stage'),
-      h(
-        'table',
-        { class: 'table' },
-        h(
-          'tbody',
-          {},
-          (state.settings.stages || []).map((st) => h('tr', {}, h('td', {}, st), h('td', {}, s.stages.find((x) => x.stage === st)?.n || 0)))
-        )
-      )
+      (state.settings.stages || []).map((st) => {
+        const n = s.stages.find((x) => x.stage === st)?.n || 0;
+        return h('div', { class: 'stage-row' }, h('span', { class: 'stage-name' }, st), h('div', { class: 'stage-track' }, h('div', { class: 'stage-bar', style: 'width:' + (n / stageMax) * 100 + '%' })), h('span', { class: 'stage-n' }, String(n)));
+      })
     ),
   ];
 }
