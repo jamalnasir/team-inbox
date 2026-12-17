@@ -68,6 +68,7 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
   - Conditions: only a contact's first message, during or outside business hours, the contact's stage, a tag on the contact. Keywords are optional.
   - Only the first rule that fits runs, checked from oldest to newest. A rule that assigns takes the place of auto-assignment.
   - A rule without keywords can only auto-reply to a first message, so it can never answer every message a contact sends.
+- **Response time target:** set how many minutes a contact may wait for a reply from a person. Conversations over the target are marked ⏱ in the inbox, listed under an **Overdue** view and counted on the dashboard. Optionally they return to the unassigned queue or go to a named team member. Time outside working hours can be left out of the count.
 - **"No reply" follow-ups:** automatic nudges after N hours of silence, cancelled as soon as the contact answers.
 
 ### Broadcasts
@@ -451,6 +452,7 @@ stripe listen --forward-to localhost:3000/stripe/webhook
   3. The message is sent through the Cloud API with the workspace's decrypted token, then stored.
   4. Delivery and read receipts update it later through the webhook.
 - **Broadcasts:** a second background loop sends queued broadcast messages in batches of 20, with the same locking.
+- **Response target:** a third loop checks every 30 seconds for conversations that have waited past the target, flags each one once and applies the escalation.
 - **Scheduler:** a background loop sends due follow-ups. It uses `FOR UPDATE SKIP LOCKED`, so several app instances can run safely.
 
 ---
@@ -463,7 +465,7 @@ stripe listen --forward-to localhost:3000/stripe/webhook
 | `users` | Team members: workspace, name, email, password hash, role, active, platform operator flag. |
 | `auth_tokens` | Password reset and invite links: a hash of the token, its kind and expiry. |
 | `wa_accounts` | One connected WhatsApp number per workspace, with the access token and app secret **encrypted**. |
-| `contacts` | Conversations: WhatsApp ID, name, stage, tags, custom field values, assignee, status, unread count, last message times. |
+| `contacts` | Conversations: WhatsApp ID, name, stage, tags, custom field values, waiting-since and response-target times, assignee, status, unread count, last message times. |
 | `messages` | Every message in and out: type, body, media, WhatsApp message ID, delivery status, sender (contact, user or automation). |
 | `media_files` | A copy of every file the team sends, so it stays viewable after Meta's 30-day media retention and in demo mode. |
 | `notes` | Internal notes per conversation. |
@@ -512,7 +514,7 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 
 | Method | Path | Permission | Description |
 | --- | --- | --- | --- |
-| GET | `/contacts` | signed in | List with `filter` (open, mine, unassigned, closed, all), `stage`, `tag`, `q`. Paged: `limit` (default 50, max 500) and `before` (the `next_cursor` of the previous page) |
+| GET | `/contacts` | signed in | List with `filter` (open, mine, unassigned, overdue, closed, all), `stage`, `tag`, `q`. Paged: `limit` (default 50, max 500) and `before` (the `next_cursor` of the previous page) |
 | POST | `/contacts` | `inbox.reply` | Start a chat with a template |
 | GET | `/contacts/:id` | signed in | The newest 60 messages (`more` says whether older ones exist), notes, events, follow-ups |
 | GET | `/contacts/:id/messages` | signed in | Older messages: `before=<created_at>_<id>` of the oldest loaded message, `limit` (default 60, max 200) |

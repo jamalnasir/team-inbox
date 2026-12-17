@@ -362,6 +362,17 @@ const MIGRATIONS = [
   ALTER TABLE rules ADD COLUMN conditions JSONB NOT NULL DEFAULT '{}';
   ALTER TABLE rules ADD COLUMN assign_to BIGINT REFERENCES users(id) ON DELETE SET NULL;
   `,
+
+  // 10: response-time target. waiting_since: the contact's oldest unanswered message.
+  // sla_due_at: when that wait passes the workspace's target. sla_alerted_at: when it was flagged.
+  `
+  ALTER TABLE contacts ADD COLUMN waiting_since BIGINT;
+  ALTER TABLE contacts ADD COLUMN sla_due_at BIGINT;
+  ALTER TABLE contacts ADD COLUMN sla_alerted_at BIGINT;
+  UPDATE contacts SET waiting_since = last_inbound_at
+    WHERE status = 'open' AND last_inbound_at IS NOT NULL AND last_inbound_at > COALESCE(last_outbound_at, 0);
+  CREATE INDEX contacts_sla_due ON contacts (sla_due_at) WHERE sla_due_at IS NOT NULL AND sla_alerted_at IS NULL;
+  `,
 ];
 
 export async function migrate() {
@@ -405,6 +416,11 @@ export const DEFAULT_SETTINGS = {
     { key: 'company', label: 'Company' },
   ],
   auto_assign: 'round_robin', // off | round_robin | least_busy
+  // Response-time target: minutes a contact may wait for a reply (0 = off).
+  sla_minutes: 0,
+  sla_business_hours: true, // only count minutes inside business hours
+  sla_escalation: 'none', // none (flag only) | queue (back to unassigned) | user (assign to sla_escalate_to)
+  sla_escalate_to: null,
   welcome_enabled: true,
   welcome_text: 'Hi {{first_name}}, thanks for contacting {{company}}! Someone from our team will reply shortly. How can we help?',
   after_hours_enabled: true,

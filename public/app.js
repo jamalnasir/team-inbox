@@ -165,6 +165,12 @@ function colorFor(seed) {
 }
 const avatar = (c, size = '') => h('div', { class: `avatar ${size}`, style: `background:${colorFor(c.wa_id)}` }, initials(displayName(c)));
 const userAvatar = (u) => h('div', { class: 'avatar', style: `background:${colorFor('u' + u.id)}`, title: u.name }, initials(u.name));
+/** Waiting for a reply longer than the workspace's response target. */
+const isOverdue = (c) => c.status === 'open' && !!c.sla_due_at && Date.now() >= c.sla_due_at;
+const overduePill = (c) =>
+  isOverdue(c)
+    ? h('span', { class: 'pill pill-overdue', title: `Waiting for a reply since ${fmtDateTime(c.waiting_since)}, longer than your ${state.settings.sla_minutes}-minute target` }, `⏱ ${fmtDuration(Date.now() - c.waiting_since)}`)
+    : null;
 const paramCount = (body) => Math.max(0, ...[...String(body).matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((m) => Number(m[1])));
 
 /** Same placeholders the server fills in automation texts, for quick replies typed by a team member. */
@@ -711,6 +717,12 @@ function connectSocket() {
   });
   socket.on('message:update', (m) => upsertDetail('messages', m));
   socket.on('note:new', (n) => upsertDetail('notes', n));
+  socket.on('sla:overdue', (d) => {
+    // Tell the person who has the chat, anyone when it is unassigned, and those who oversee the team.
+    if (d.assigned_to == null || d.assigned_to === state.user.id || can('reports')) {
+      toast(`${d.name} has been waiting longer than ${d.minutes} min for a reply`, 'error');
+    }
+  });
   socket.on('event:new', (e) => upsertDetail('events', e));
   socket.on('followup:update', (f) => {
     if (state.detail?.contact.id !== f.contact_id) return;
@@ -1111,6 +1123,8 @@ function renderList() {
       ['closed', 'Closed'],
       ['all', 'All'],
     ];
+    // Only shown when a response target is set, or while this view is selected.
+    if (state.settings.sla_minutes > 0 || state.filter === 'overdue') defs.splice(3, 0, ['overdue', 'Overdue']);
     tabs.replaceChildren(
       ...defs.map(([key, label]) =>
         h(
@@ -1162,6 +1176,7 @@ function renderList() {
             h('span', { class: 'pill pill-stage' }, c.stage),
             h('span', { class: 'ci-assignee' }, c.assignee_name ? c.assignee_name : 'Unassigned'),
             c.status === 'closed' ? h('span', { class: 'pill' }, 'Closed') : null,
+            overduePill(c),
             viewers.length ? h('span', { title: `${viewers.map((v) => v.name).join(', ')} viewing` }, '👀') : null
           )
         )
@@ -1273,6 +1288,7 @@ function renderChatHead() {
     h('button', { class: 'icon-btn back-btn', onclick: closeChat, 'aria-label': 'Back' }, '←'),
     avatar(c),
     h('div', { class: 'chat-title' }, h('div', { class: 'chat-name' }, displayName(c)), h('div', { class: 'muted small' }, `+${c.wa_id} · ${c.stage}`)),
+    overduePill(c),
     viewers.length ? h('span', { class: 'viewing-chip' }, `${viewers.map((v) => v.name).join(', ')} also viewing`) : null,
     h(
       'div',
@@ -2352,6 +2368,7 @@ async function tabDashboard() {
       { class: 'stats' },
       stat('Open conversations', s.totals.open),
       stat('Waiting for reply', s.totals.awaiting_reply),
+      state.settings.sla_minutes > 0 ? stat('Over response target', s.totals.overdue) : null,
       stat('Unassigned', s.totals.unassigned),
       stat('New contacts (7 days)', s.totals.new_7d),
       stat('Avg first response (7d)', fmtDuration(s.firstResponse.avg_ms)),
@@ -2904,6 +2921,15 @@ async function tabAutomation() {
   const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const dayBoxes = [1, 2, 3, 4, 5, 6, 0].map((d) => ({ d, el: h('input', { type: 'checkbox', checked: bh.days.includes(d) }) }));
   const stages = h('textarea', { class: 'input', rows: '2', value: s.stages.join(', ') });
+  const slaMinutes = h('input', { class: 'input', type: 'number', min: '0', max: '10080', step: '1', value: s.sla_minutes });
+  const slaBh = h('input', { type: 'checkbox', checked: s.sla_business_hours });
+  const slaTo = h(
+    'select',
+    { class: 'input', value: s.sla_escalation === 'user' ? String(s.sla_escalate_to || '') : s.sla_escalation },
+    h('option', { value: 'none' }, 'Only flag the conversation'),
+    h('option', { value: 'queue' }, 'Flag it and return it to the unassigned queue'),
+    activeUsers().map((u) => h('option', { value: u.id }, `Flag it and assign it to ${u.name}`))
+  );
   const save = async () => {
     try {
       state.settings = await api('PUT', '/settings', {
@@ -2915,7 +2941,12 @@ async function tabAutomation() {
         after_hours_text: ahText.value,
         business_hours: { timezone: tz.value.trim(), start: start.value, end: end.value, days: dayBoxes.filter((x) => x.el.checked).map((x) => x.d) },
         stages: stages.value.split(',').map((x) => x.trim()).filter(Boolean),
+        sla_minutes: Number(slaMinutes.value) || 0,
+        sla_business_hours: slaBh.checked,
+        sla_escalate_to: /^\d+$/.test(slaTo.value) ? Number(slaTo.value) : null,
+        sla_escalation: /^\d+$/.test(slaTo.value) ? 'user' : slaTo.value,
       });
+
       toast('Automation settings saved');
     } catch (e) {
       toast(e.message, 'error');
@@ -2936,6 +2967,19 @@ async function tabAutomation() {
       h('div', { class: 'row' }, field('Opens', start), field('Closes', end), field('Timezone', tz)),
       tzList,
       field('After-hours message', ahText, ph + ', {{hours}}')
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, 'Response time target'),
+      h('p', { class: 'muted small', style: 'margin-top:0' }, 'How long a contact may wait for a reply from a team member. Automatic replies do not count as an answer. Conversations over the target are marked ⏱ in the inbox and listed under "Overdue".'),
+      h(
+        'div',
+        { class: 'row' },
+        field('Reply within (minutes)', slaMinutes, '0 turns the target off.'),
+        field('When the target is missed', slaTo)
+      ),
+      h('label', { class: 'check' }, slaBh, 'Only count time inside working hours')
     ),
     h('button', { class: 'btn btn-primary', onclick: save }, 'Save automation settings'),
   ];
@@ -3464,6 +3508,11 @@ window.addEventListener('focus', () => {
   if (state.current && state.detail?.contact.unread) markReadSoon(state.current);
 });
 setInterval(() => {
+  // keep the ⏱ waiting times in the list and chat header fresh
+  if (state.user && state.view === 'inbox' && state.settings.sla_minutes > 0) {
+    renderList();
+    if (!$('#chat-head')?.contains(document.activeElement)) renderChatHead(); // not while its assign menu is open
+  }
   // keep "x hours left" in the reply-window info fresh
   if (state.detail) {
     const c = state.detail.contact;

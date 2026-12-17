@@ -70,6 +70,7 @@ textarea.input { resize: vertical; min-height: 70px; }
   background: #eef0f3; color: #475467; white-space: nowrap;
 }
 .pill-stage { background: var(--primary-soft); color: var(--primary); }
+.pill-overdue { background: var(--danger-soft); color: var(--danger); font-weight: 600; white-space: nowrap; }
 .pill-pending { background: #eef4ff; color: #2952cc; }
 .pill-sent { background: var(--primary-soft); color: var(--primary); }
 .pill-failed { background: var(--danger-soft); color: var(--danger); }

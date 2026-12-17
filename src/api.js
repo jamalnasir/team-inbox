@@ -23,6 +23,7 @@ import {
 import { emit, disconnect } from './realtime.js';
 import { mailMode, sendPasswordReset, sendInvite } from './email.js';
 import { parseCsv, toCsv, unguard } from './csv.js';
+import { recomputeSla, CLEAR_WAITING } from './sla.js';
 import { OPT_OUT_TAG, previewAudience, createBroadcast, listBroadcasts, broadcastErrors, cancelBroadcast } from './broadcasts.js';
 import * as wa from './whatsapp.js';
 import {
@@ -444,6 +445,10 @@ r.get(
       p.push(req.user.id);
     } else if (filter === 'unassigned') where.push("c.status = 'open' AND c.assigned_to IS NULL");
     else if (filter === 'closed') where.push("c.status = 'closed'");
+    else if (filter === 'overdue') {
+      where.push("c.status = 'open' AND c.sla_due_at <= ?");
+      p.push(now());
+    }
     if (stage) {
       where.push('c.stage = ?');
       p.push(String(stage));
@@ -486,9 +491,11 @@ r.get(
               COUNT(*) FILTER (WHERE status = 'open' AND assigned_to = ?) AS mine,
               COUNT(*) FILTER (WHERE status = 'open' AND assigned_to IS NULL) AS unassigned,
               COUNT(*) FILTER (WHERE status = 'closed') AS closed,
+              COUNT(*) FILTER (WHERE status = 'open' AND sla_due_at <= ?) AS overdue,
               COUNT(*) AS "all"
        FROM contacts WHERE workspace_id = ?${limited ? ' AND (assigned_to IS NULL OR assigned_to = ?)' : ''}`,
       req.user.id,
+      now(),
       req.ws,
       ...(limited ? [req.user.id] : [])
     );
@@ -845,7 +852,7 @@ r.patch(
       if (!['open', 'closed'].includes(b.status)) throw httpError(400, 'Unknown status');
       if (b.status !== c.status) {
         await run(
-          `UPDATE contacts SET status = ?, unread = CASE WHEN ? = 'closed' THEN 0 ELSE unread END WHERE id = ?`,
+          `UPDATE contacts SET status = ?, unread = CASE WHEN ? = 'closed' THEN 0 ELSE unread END${b.status === 'closed' ? `, ${CLEAR_WAITING}` : ''} WHERE id = ?`,
           b.status,
           b.status,
           id
@@ -1113,6 +1120,23 @@ r.put(
         case 'auto_assign':
           if (!['off', 'round_robin', 'least_busy'].includes(v)) throw httpError(400, 'Unknown assignment mode');
           break;
+        case 'sla_minutes':
+          v = Math.round(Number(v));
+          if (!(v >= 0 && v <= 10080)) throw httpError(400, 'The response target must be between 0 and 10080 minutes');
+          break;
+        case 'sla_business_hours':
+          v = !!v;
+          break;
+        case 'sla_escalation':
+          if (!['none', 'queue', 'user'].includes(v)) throw httpError(400, 'Unknown escalation');
+          break;
+        case 'sla_escalate_to':
+          if (v != null && v !== '') {
+            const u = await get('SELECT id FROM users WHERE workspace_id = ? AND id = ? AND active', req.ws, toId(v, 'user'));
+            if (!u) throw httpError(400, 'That user is not an active member of this workspace');
+            v = u.id;
+          } else v = null;
+          break;
         case 'contact_fields':
           continue; // has its own endpoint and permission: PUT /contact-fields
         case 'stages':
@@ -1127,6 +1151,8 @@ r.put(
       await setSetting(req.ws, key, v);
     }
     if (b.company_name) await run('UPDATE workspaces SET name = ? WHERE id = ?', str(b.company_name, 'Company name', { max: 80 }), req.ws);
+    if (b.sla_escalation === 'user' && !(await getSetting(req.ws, 'sla_escalate_to'))) throw httpError(400, 'Choose who overdue conversations go to');
+    if (['sla_minutes', 'sla_business_hours', 'business_hours'].some((k) => k in b)) await recomputeSla(req.ws);
     const s = await getPublicSettings(req.ws);
     emit(req.ws, 'settings:update', s);
     res.json(s);
@@ -1372,9 +1398,11 @@ r.get(
       `SELECT COUNT(*) FILTER (WHERE status = 'open') AS open,
               COUNT(*) FILTER (WHERE status = 'open' AND assigned_to IS NULL) AS unassigned,
               COUNT(*) FILTER (WHERE status = 'open' AND unread > 0) AS awaiting_reply,
+              COUNT(*) FILTER (WHERE status = 'open' AND sla_due_at <= ?) AS overdue,
               COUNT(*) FILTER (WHERE created_at >= ?) AS new_7d,
               COUNT(*) AS total
        FROM contacts WHERE workspace_id = ?`,
+      now(),
       week,
       ws
     );

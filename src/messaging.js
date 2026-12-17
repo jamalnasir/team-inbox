@@ -5,6 +5,7 @@ import * as wa from './whatsapp.js';
 import { emit } from './realtime.js';
 import { workspaceAccess } from './billing.js';
 import { now, httpError, renderTemplate, preview } from './util.js';
+import { startWaiting, CLEAR_WAITING } from './sla.js';
 
 /** WhatsApp only allows free-form replies within 24h of the contact's last message. */
 export const WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -178,7 +179,8 @@ export async function sendMessage(ws, { contactId, kind = 'text', text, template
     ts
   );
   await run(
-    'UPDATE contacts SET last_message_at = ?, last_message_preview = ?, last_outbound_at = ? WHERE workspace_id = ? AND id = ?',
+    // A reply from a team member ends the contact's wait; automatic messages don't.
+    `UPDATE contacts SET last_message_at = ?, last_message_preview = ?, last_outbound_at = ?${senderType === 'user' ? `, ${CLEAR_WAITING}` : ''} WHERE workspace_id = ? AND id = ?`,
     ts,
     preview(body || (type === 'document' && media?.filename ? `📎 ${media.filename}` : ''), type),
     ts,
@@ -347,6 +349,7 @@ export async function handleInbound(ws, { waId, profileName, msg }) {
     c.id
   );
   if (c.status === 'closed') await logEvent(ws, c.id, null, 'reopened', 'Reopened: contact sent a new message');
+  if (!c.waiting_since) await startWaiting(ws, c.id, ts);
 
   const cancelled = await all(
     `UPDATE followups SET status = 'cancelled', error = 'Contact replied first'
