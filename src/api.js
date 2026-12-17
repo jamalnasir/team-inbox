@@ -1139,7 +1139,9 @@ async function ruleInput(ws, b) {
     kind,
     name: str(b.name, 'Name', { required: true, max: 80 }),
     active: b.active !== false,
-    keywords: kind === 'keyword' ? str(b.keywords, 'Keywords', { required: true, max: 500 }) : null,
+    keywords: kind === 'keyword' ? str(b.keywords, 'Keywords', { max: 500 }) : null,
+    conditions: '{}',
+    assign_to: null,
     match_type: b.match_type === 'exact' ? 'exact' : 'contains',
     reply_text: str(b.reply_text, 'Reply', { max: 4096 }),
     template_id: null,
@@ -1157,15 +1159,41 @@ async function ruleInput(ws, b) {
       out.template_params = JSON.stringify(Array.isArray(b.template_params) ? b.template_params.map((p) => String(p).trim()) : []);
     }
     if (!out.reply_text && !out.template_id) throw httpError(400, 'Choose a template or write a message');
-  } else if (!out.reply_text && !out.set_stage && !out.add_tag) {
-    throw httpError(400, 'Add at least one action: a reply, a stage or a tag');
+  } else {
+    const src = b.conditions && typeof b.conditions === 'object' ? b.conditions : {};
+    const cond = {};
+    if (src.when === 'first') cond.when = 'first';
+    if (src.hours === 'inside' || src.hours === 'outside') cond.hours = src.hours;
+    const stage = str(src.stage, 'Stage', { max: 40 });
+    if (stage) {
+      if (!(await getSetting(ws, 'stages')).includes(stage)) throw httpError(400, 'Unknown stage');
+      cond.stage = stage;
+    }
+    const tag = str(src.tag, 'Tag', { max: 40 });
+    if (tag) cond.tag = tag;
+    out.conditions = JSON.stringify(cond);
+    if (b.assign_to) {
+      const u = await get('SELECT id FROM users WHERE workspace_id = ? AND id = ? AND active', ws, toId(b.assign_to, 'user'));
+      if (!u) throw httpError(400, 'That user is not an active member of this workspace');
+      out.assign_to = u.id;
+    }
+    if (!out.keywords && !Object.keys(cond).length) throw httpError(400, 'Add keywords or at least one condition, so the rule does not run on every message');
+    // Without keywords a reply would go out on every matching message; only the first message is safe.
+    if (!out.keywords && out.reply_text && cond.when !== 'first') {
+      throw httpError(400, "A rule without keywords can only auto-reply to a contact's first message. Add keywords, or limit the rule to the first message.");
+    }
+    if (!out.reply_text && !out.set_stage && !out.add_tag && !out.assign_to) {
+      throw httpError(400, 'Add at least one action: a reply, a stage, a tag or an assignee');
+    }
   }
   return out;
 }
 
 const rulesList = (ws) =>
   all(
-    'SELECT r.*, t.name AS template_name FROM rules r LEFT JOIN templates t ON t.id = r.template_id WHERE r.workspace_id = ? ORDER BY r.kind, r.id',
+    `SELECT r.*, t.name AS template_name, u.name AS assignee_name FROM rules r
+       LEFT JOIN templates t ON t.id = r.template_id LEFT JOIN users u ON u.id = r.assign_to
+     WHERE r.workspace_id = ? ORDER BY r.kind, r.id`,
     ws
   );
 
@@ -1177,9 +1205,9 @@ r.post(
   ah(async (req, res) => {
     const v = await ruleInput(req.ws, req.body);
     await run(
-      `INSERT INTO rules (workspace_id, name, kind, active, keywords, match_type, reply_text, template_id, template_params, set_stage, add_tag, delay_hours, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?)`,
-      req.ws, v.name, v.kind, v.active, v.keywords, v.match_type, v.reply_text, v.template_id, v.template_params, v.set_stage, v.add_tag, v.delay_hours, now()
+      `INSERT INTO rules (workspace_id, name, kind, active, keywords, match_type, reply_text, template_id, template_params, set_stage, add_tag, delay_hours, conditions, assign_to, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?::jsonb, ?, ?)`,
+      req.ws, v.name, v.kind, v.active, v.keywords, v.match_type, v.reply_text, v.template_id, v.template_params, v.set_stage, v.add_tag, v.delay_hours, v.conditions, v.assign_to, now()
     );
     res.json(await rulesList(req.ws));
   })
@@ -1193,8 +1221,8 @@ r.put(
     const v = await ruleInput(req.ws, req.body);
     await run(
       `UPDATE rules SET name = ?, kind = ?, active = ?, keywords = ?, match_type = ?, reply_text = ?, template_id = ?,
-         template_params = ?::jsonb, set_stage = ?, add_tag = ?, delay_hours = ? WHERE workspace_id = ? AND id = ?`,
-      v.name, v.kind, v.active, v.keywords, v.match_type, v.reply_text, v.template_id, v.template_params, v.set_stage, v.add_tag, v.delay_hours, req.ws, id
+         template_params = ?::jsonb, set_stage = ?, add_tag = ?, delay_hours = ?, conditions = ?::jsonb, assign_to = ? WHERE workspace_id = ? AND id = ?`,
+      v.name, v.kind, v.active, v.keywords, v.match_type, v.reply_text, v.template_id, v.template_params, v.set_stage, v.add_tag, v.delay_hours, v.conditions, v.assign_to, req.ws, id
     );
     res.json(await rulesList(req.ws));
   })

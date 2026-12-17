@@ -355,6 +355,13 @@ const MIGRATIONS = [
   CREATE INDEX broadcast_recipients_b ON broadcast_recipients (broadcast_id, status);
   CREATE INDEX broadcast_recipients_pending ON broadcast_recipients (id) WHERE status = 'pending';
   `,
+
+  // 9: message rules can have conditions besides keywords, and can assign the conversation.
+  // conditions: { when: 'first', hours: 'inside' | 'outside', stage, tag }, each one optional.
+  `
+  ALTER TABLE rules ADD COLUMN conditions JSONB NOT NULL DEFAULT '{}';
+  ALTER TABLE rules ADD COLUMN assign_to BIGINT REFERENCES users(id) ON DELETE SET NULL;
+  `,
 ];
 
 export async function migrate() {

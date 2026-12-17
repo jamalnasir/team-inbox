@@ -64,7 +64,10 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
 ### Automation
 - **Welcome message** for first-time contacts.
 - **After-hours auto-reply** based on business hours and time zone, at most once every 12 hours per contact.
-- **Keyword rules:** when a message contains certain words, send a reply, move the contact to a stage and add a tag.
+- **Message rules:** when a message contains certain words, or meets conditions you choose, send a reply, move the contact to a stage, add a tag and assign the conversation to someone.
+  - Conditions: only a contact's first message, during or outside business hours, the contact's stage, a tag on the contact. Keywords are optional.
+  - Only the first rule that fits runs, checked from oldest to newest. A rule that assigns takes the place of auto-assignment.
+  - A rule without keywords can only auto-reply to a first message, so it can never answer every message a contact sends.
 - **"No reply" follow-ups:** automatic nudges after N hours of silence, cancelled as soon as the contact answers.
 
 ### Broadcasts
@@ -466,7 +469,7 @@ stripe listen --forward-to localhost:3000/stripe/webhook
 | `notes` | Internal notes per conversation. |
 | `events` | Activity log: assignments, stage and tag changes, automations, follow-ups. |
 | `templates` | WhatsApp message templates (synced from Meta or added by hand). |
-| `rules` | Keyword rules and "no reply" follow-up rules. |
+| `rules` | Message rules (keywords, conditions, actions) and "no reply" follow-up rules. |
 | `broadcasts` | Broadcasts: name, template, variables, audience filter, status. |
 | `broadcast_recipients` | One row per contact in a broadcast: status, the message sent, error. |
 | `followups` | Scheduled messages: send time, text or template, status, cancel-on-reply. |
@@ -545,7 +548,7 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 | --- | --- | --- | --- |
 | GET / PUT | `/settings` | read: signed in, write: `settings` | Workspace settings |
 | GET / PUT / DELETE | `/whatsapp` | `settings` | Connection status, connect, disconnect |
-| GET / POST | `/rules`, PUT / DELETE `/rules/:id` | `automations` | Keyword and follow-up rules |
+| GET / POST | `/rules`, PUT / DELETE `/rules/:id` | `automations` | Message rules and follow-up rules. Message rules take `keywords`, `conditions` (`when`, `hours`, `stage`, `tag`), `reply_text`, `set_stage`, `add_tag`, `assign_to` |
 | GET | `/templates` | signed in | Templates |
 | POST / PUT / DELETE | `/templates`, `/templates/:id` | `templates` | Manage templates |
 | POST | `/templates/sync` | `templates` | Sync from Meta |

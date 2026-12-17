@@ -94,21 +94,36 @@ export async function autoAssign(ws, contactId) {
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-async function matchKeywordRule(ws, text) {
+/**
+ * The first active message rule that fits: its keywords (if it has any) and every one of its conditions.
+ * `contact` is the contact as it was before this message's rule ran; `inHours` is whether the
+ * business is open right now.
+ */
+async function matchMessageRule(ws, text, { contact, isNew, inHours }) {
   const t = String(text || '').trim().toLowerCase();
-  if (!t) return null;
   for (const rule of await all("SELECT * FROM rules WHERE workspace_id = ? AND kind = 'keyword' AND active ORDER BY id", ws)) {
+    const cond = rule.conditions || {};
+    if (cond.when === 'first' && !isNew) continue;
+    if (cond.hours === 'inside' && !inHours) continue;
+    if (cond.hours === 'outside' && inHours) continue;
+    if (cond.stage && contact.stage !== cond.stage) continue;
+    if (cond.tag && !contact.tags.includes(cond.tag)) continue;
     const words = String(rule.keywords || '')
       .split(',')
       .map((w) => w.trim().toLowerCase())
       .filter(Boolean);
+    if (!words.length) return rule; // no keywords: the conditions alone decide
     const hit = words.some((w) =>
       rule.match_type === 'exact' ? t === w : new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRe(w)}($|[^\\p{L}\\p{N}])`, 'iu').test(t)
     );
-    if (hit) return rule;
+    if (t && hit) return rule;
   }
   return null;
 }
+
+/** The team member a rule assigns to, if they are still an active member of the workspace. */
+const ruleAssignee = (ws, rule) =>
+  rule?.assign_to ? get('SELECT id, name FROM users WHERE workspace_id = ? AND id = ? AND active', ws, rule.assign_to) : null;
 
 async function applyRule(ws, rule, contactId) {
   const c = await getContact(ws, contactId);
@@ -119,6 +134,11 @@ async function applyRule(ws, rule, contactId) {
   if (rule.add_tag && !c.tags.includes(rule.add_tag)) {
     await run('UPDATE contacts SET tags = ?::jsonb WHERE id = ?', JSON.stringify([...c.tags, rule.add_tag]), contactId);
     await logEvent(ws, contactId, null, 'tags', `Tag added: ${rule.add_tag} (rule "${rule.name}")`);
+  }
+  const assignee = await ruleAssignee(ws, rule);
+  if (assignee && assignee.id !== c.assigned_to) {
+    await run('UPDATE contacts SET assigned_to = ? WHERE id = ?', assignee.id, contactId);
+    await logEvent(ws, contactId, null, 'assigned', `Assigned to ${assignee.name} (rule "${rule.name}")`);
   }
   await pushContact(ws, contactId);
   if (rule.reply_text) {
@@ -134,7 +154,6 @@ async function applyRule(ws, rule, contactId) {
 export async function onInbound(ws, { contact, message, isNew }) {
   try {
     if (!(await workspaceAccess(ws)).ok) return; // plan lapsed: store messages, but no automation
-    if (isNew) await autoAssign(ws, contact.id);
     const s = {
       welcome_enabled: await getSetting(ws, 'welcome_enabled'),
       welcome_text: await getSetting(ws, 'welcome_text'),
@@ -144,7 +163,9 @@ export async function onInbound(ws, { contact, message, isNew }) {
     };
 
     let replied = false;
-    const rule = await matchKeywordRule(ws, message.body);
+    const rule = await matchMessageRule(ws, message.body, { contact, isNew, inHours: isWithinBusinessHours(s.business_hours) });
+    // A rule that assigns the conversation takes the place of auto-assignment.
+    if (isNew && !(await ruleAssignee(ws, rule))) await autoAssign(ws, contact.id);
     if (rule) replied = await applyRule(ws, rule, contact.id);
 
     const c = await getContact(ws, contact.id);

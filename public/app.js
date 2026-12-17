@@ -2973,22 +2973,33 @@ async function tabRules() {
     h(
       'div',
       { class: 'card' },
-      h('div', { class: 'card-head' }, h('h3', {}, 'Keyword auto-replies'), h('button', { class: 'btn btn-primary btn-sm', onclick: () => ruleModal('keyword') }, '+ Add rule')),
+      h('div', { class: 'card-head' }, h('h3', {}, 'Message rules'), h('button', { class: 'btn btn-primary btn-sm', onclick: () => ruleModal('keyword') }, '+ Add rule')),
       keyword.length
         ? keyword.map((r) =>
             item(
               r,
               [
-                `When a message ${r.match_type === 'exact' ? 'is exactly' : 'contains'}: ${r.keywords}`,
+                r.keywords ? `When a message ${r.match_type === 'exact' ? 'is exactly' : 'contains'}: ${r.keywords}` : 'When any message arrives',
+                [
+                  r.conditions?.when === 'first' && "it is the contact's first message",
+                  r.conditions?.hours === 'inside' && 'during business hours',
+                  r.conditions?.hours === 'outside' && 'outside business hours',
+                  r.conditions?.stage && `the contact is in stage ${r.conditions.stage}`,
+                  r.conditions?.tag && `the contact has tag ${r.conditions.tag}`,
+                ]
+                  .filter(Boolean)
+                  .map((x) => `   and ${x}`)
+                  .join('\n'),
                 r.reply_text && `→ reply: “${r.reply_text}”`,
                 r.set_stage && `→ move to stage ${r.set_stage}`,
                 r.add_tag && `→ add tag ${r.add_tag}`,
+                r.assign_to && `→ assign to ${r.assignee_name || 'a removed user'}`,
               ]
                 .filter(Boolean)
                 .join('\n')
             )
           )
-        : h('div', { class: 'muted' }, 'No keyword rules yet. Example: when a message contains "salary, pay", reply with your pay range.')
+        : h('div', { class: 'muted' }, 'No rules yet. Examples: when a message contains "price, pricing", reply with your price list; or assign every first message outside business hours to the person on call.')
     ),
     h(
       'div',
@@ -3016,17 +3027,52 @@ function ruleModal(kind, rule) {
     const match = h('select', { class: 'input', value: r.match_type }, h('option', { value: 'contains' }, 'Message contains any keyword'), h('option', { value: 'exact' }, 'Message is exactly a keyword'));
     const stage = h('select', { class: 'input', value: r.set_stage || '' }, h('option', { value: '' }, "Don't change"), (state.settings.stages || []).map((s) => h('option', { value: s }, s)));
     const tag = h('input', { class: 'input', value: r.add_tag || '', placeholder: 'e.g. asked-salary' });
+    const cond = r.conditions || {};
+    const when = h('select', { class: 'input', value: cond.when || '' }, h('option', { value: '' }, 'Every message'), h('option', { value: 'first' }, "Only a contact's first message"));
+    const hours = h(
+      'select',
+      { class: 'input', value: cond.hours || '' },
+      h('option', { value: '' }, 'Any time'),
+      h('option', { value: 'inside' }, 'During business hours'),
+      h('option', { value: 'outside' }, 'Outside business hours')
+    );
+    const condStage = h('select', { class: 'input', value: cond.stage || '' }, h('option', { value: '' }, 'Any stage'), (state.settings.stages || []).map((s) => h('option', { value: s }, s)));
+    const condTag = h('input', { class: 'input', value: cond.tag || '', placeholder: 'Any' });
+    const assign = h(
+      'select',
+      { class: 'input', value: r.assign_to || '' },
+      h('option', { value: '' }, "Don't change"),
+      activeUsers().map((u) => h('option', { value: u.id }, u.name)),
+      r.assign_to && !activeUsers().some((u) => u.id === r.assign_to) ? h('option', { value: r.assign_to }, r.assignee_name || 'Inactive user') : null
+    );
     body = h(
       'div',
       {},
       field('Rule name', name),
-      field('Keywords', keywords, 'Comma-separated, not case-sensitive. Whole words only.'),
+      h('h4', { class: 'form-section' }, 'When'),
+      field('Keywords (optional)', keywords, 'Comma-separated, not case-sensitive. Whole words only. Leave empty to run on any message that meets the conditions below.'),
       field('Match', match),
+      h('div', { class: 'row' }, field('Which messages', when), field('Time', hours)),
+      h('div', { class: 'row' }, field('Contact is in stage', condStage), field('Contact has tag', condTag)),
+      h('h4', { class: 'form-section' }, 'Then'),
       field('Auto-reply (optional)', reply, 'Placeholders: {{first_name}}, {{name}}, {{company}}, {{agent}}'),
       h('div', { class: 'row' }, field('Move to stage', stage), field('Add tag', tag)),
+      field('Assign to', assign, 'Takes the place of auto-assignment, and moves the chat even if someone else has it.'),
+      h('p', { class: 'muted small' }, 'Rules are checked from oldest to newest and only the first one that fits runs.'),
       h('label', { class: 'check' }, active, 'Active')
     );
-    collect = () => ({ kind, name: name.value, active: active.checked, keywords: keywords.value, match_type: match.value, reply_text: reply.value, set_stage: stage.value || null, add_tag: tag.value });
+    collect = () => ({
+      kind,
+      name: name.value,
+      active: active.checked,
+      keywords: keywords.value,
+      match_type: match.value,
+      reply_text: reply.value,
+      set_stage: stage.value || null,
+      add_tag: tag.value,
+      assign_to: assign.value ? Number(assign.value) : null,
+      conditions: { when: when.value, hours: hours.value, stage: condStage.value, tag: condTag.value.trim() },
+    });
   } else {
     const delay = h('input', { class: 'input', type: 'number', min: '1', max: '720', step: '1', value: r.delay_hours });
     let useTpl = !!r.template_id || !rule;
@@ -3051,7 +3097,7 @@ function ruleModal(kind, rule) {
     };
   }
   modal({
-    title: rule ? 'Edit rule' : kind === 'keyword' ? 'New keyword rule' : 'New automatic follow-up',
+    title: rule ? 'Edit rule' : kind === 'keyword' ? 'New message rule' : 'New automatic follow-up',
     wide: true,
     body,
     actions: [
