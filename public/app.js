@@ -62,6 +62,28 @@ const state = {
 let socket = null;
 let composerMode = 'reply';
 let sidePending = false;
+
+/** Unsent composer text per conversation, kept across chat switches and reloads. */
+const DRAFTS_KEY = 'hi_drafts';
+const drafts = (() => {
+  try {
+    return new Map(Object.entries(JSON.parse(localStorage.getItem(DRAFTS_KEY) || '{}')));
+  } catch {
+    return new Map();
+  }
+})();
+const draftKey = (cid) => `${state.user?.id}:${cid}`;
+const getDraft = (cid) => drafts.get(draftKey(cid));
+function setDraft(cid, text, mode) {
+  if (!cid || !state.user) return;
+  const had = drafts.has(draftKey(cid));
+  if (text.trim()) drafts.set(draftKey(cid), { text, mode });
+  else drafts.delete(draftKey(cid));
+  try {
+    localStorage.setItem(DRAFTS_KEY, JSON.stringify(Object.fromEntries(drafts)));
+  } catch {}
+  if (had !== drafts.has(draftKey(cid))) renderList();
+}
 const typingTimers = new Map();
 
 /** Permission checks mirror the server's role table (auth.js ROLES); the server enforces them. */
@@ -141,14 +163,14 @@ const userAvatar = (u) => h('div', { class: 'avatar', style: `background:${color
 const paramCount = (body) => Math.max(0, ...[...String(body).matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((m) => Number(m[1])));
 
 /** Same placeholders the server fills in automation texts, for quick replies typed by a team member. */
-function fillLocal(text, c = state.detail?.contact) {
+function fillLocal(text, c = state.detail?.contact, agent = state.user?.name || '') {
   const full = (c?.name || c?.profile_name || '').trim();
   const vars = {
     name: full || 'there',
     first_name: full.split(/\s+/)[0] || 'there',
     company: state.settings.company_name,
-    agent: state.user?.name || '',
-    recruiter: state.user?.name || '',
+    agent,
+    recruiter: agent,
   };
   return String(text).replace(/\{\{\s*([a-z_]+)\s*\}\}/g, (m, k) => (k in vars ? vars[k] : m));
 }
@@ -260,9 +282,40 @@ document.addEventListener('mousedown', (e) => {
   if (popoverEl && !popoverEl.contains(e.target) && !popoverAnchor?.contains(e.target)) closePopover();
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape') return;
-  if (popoverEl) closePopover();
-  else $('#modal-root').replaceChildren();
+  if (popoverEl && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+    const items = [...popoverEl.querySelectorAll('button')];
+    if (items.length) {
+      e.preventDefault();
+      const i = items.indexOf(document.activeElement);
+      items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
+    }
+    return;
+  }
+  if (e.key === 'Escape') {
+    if (popoverEl) {
+      const back = popoverAnchor;
+      closePopover();
+      if (back?.id === 'btn-quick') $('#composer-input')?.focus();
+    } else $('#modal-root').replaceChildren();
+    return;
+  }
+  if (!state.user || $('#modal-root')?.firstChild) return;
+  // Ctrl/Cmd+K: jump to the conversation search.
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    if (state.view !== 'inbox') showInbox();
+    const q = $('#list-search');
+    q?.focus();
+    q?.select();
+    return;
+  }
+  // Alt+Up / Alt+Down: previous / next conversation in the list.
+  if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && state.view === 'inbox' && state.contacts.length) {
+    e.preventDefault();
+    const i = state.contacts.findIndex((c) => c.id === state.current);
+    const next = i < 0 ? 0 : Math.max(0, Math.min(state.contacts.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)));
+    if (state.contacts[next].id !== state.current) openContact(state.contacts[next].id);
+  }
 });
 
 const field = (label, control, hint) => h('label', { class: 'field' }, h('span', {}, label), control, hint ? h('span', { class: 'hint' }, hint) : null);
@@ -356,7 +409,6 @@ function renderLogin(message = '') {
 async function finishSignIn(token) {
   state.token = token;
   localStorage.setItem('hi_token', token);
-  if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
   await boot();
 }
 
@@ -566,8 +618,47 @@ function upsertDetail(key, item) {
   renderTimeline();
 }
 
+const NOTIF_DISMISSED_KEY = 'hi_notif_dismissed';
+let notifPrompt = false;
+/** Offered after the first incoming message instead of at sign-in; browsers want a click before asking anyway. */
+function renderNotifPrompt() {
+  const slot = $('#notif-prompt');
+  if (!slot) return;
+  const show = notifPrompt && 'Notification' in window && Notification.permission === 'default';
+  slot.classList.toggle('hidden', !show);
+  if (!show) return slot.replaceChildren();
+  const done = () => {
+    notifPrompt = false;
+    renderNotifPrompt();
+  };
+  slot.replaceChildren(
+    h('span', {}, 'Get a desktop notification when a new message arrives?'),
+    h(
+      'div',
+      { class: 'notif-prompt-actions' },
+      h('button', { class: 'btn btn-sm btn-primary', onclick: () => Notification.requestPermission().catch(() => {}).then(done) }, 'Turn on'),
+      h(
+        'button',
+        {
+          class: 'btn btn-sm btn-ghost',
+          onclick: () => {
+            localStorage.setItem(NOTIF_DISMISSED_KEY, '1');
+            done();
+          },
+        },
+        'Not now'
+      )
+    )
+  );
+}
+
 function notify(m) {
-  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  if (!('Notification' in window)) return;
+  if (Notification.permission === 'default' && !notifPrompt && !localStorage.getItem(NOTIF_DISMISSED_KEY)) {
+    notifPrompt = true;
+    renderNotifPrompt();
+  }
+  if (Notification.permission !== 'granted') return;
   if (!document.hidden && state.current === m.contact_id) return;
   const c = state.contacts.find((x) => x.id === m.contact_id);
   if (c?.assigned_to && c.assigned_to !== state.user.id) return; // someone else's chat
@@ -767,7 +858,9 @@ function renderInbox() {
       h('input', {
         class: 'input',
         type: 'search',
+        id: 'list-search',
         placeholder: 'Search name, number, message or note…',
+        title: 'Search conversations (Ctrl+K)',
         value: state.q,
         oninput: debounce((e) => {
           state.q = e.target.value;
@@ -775,7 +868,8 @@ function renderInbox() {
         }, 250),
       }),
       h('div', { class: 'filter-tabs', id: 'filter-tabs' }),
-      stageSel
+      stageSel,
+      h('div', { class: 'notif-prompt hidden', id: 'notif-prompt' })
     ),
     h('div', { class: 'contact-list', id: 'contact-list' }, h('div', { class: 'loading' }, 'Loading…'))
   );
@@ -845,6 +939,7 @@ function renderList() {
   const list = $('#contact-list');
   if (!list) return;
   updateTitle();
+  renderNotifPrompt();
   if (!state.contacts.length) {
     list.replaceChildren(h('div', { class: 'empty' }, state.q ? 'No conversations match your search.' : 'No conversations here yet.'));
     return;
@@ -852,6 +947,7 @@ function renderList() {
   list.replaceChildren(
     ...state.contacts.map((c) => {
       const viewers = (state.presence.viewing[c.id] || []).filter((v) => v.id !== state.user.id);
+      const draft = c.id !== state.current ? getDraft(c.id) : null;
       return h(
         'button',
         { class: `contact-item ${c.id === state.current ? 'active' : ''} ${c.unread ? 'unread' : ''}`, onclick: () => openContact(c.id) },
@@ -863,7 +959,9 @@ function renderList() {
           h(
             'div',
             { class: 'ci-row' },
-            h('span', { class: 'ci-preview' }, c.last_message_preview || 'No messages yet'),
+            draft
+              ? h('span', { class: 'ci-preview' }, h('span', { class: 'ci-draft' }, draft.mode === 'note' ? 'Draft note: ' : 'Draft: '), draft.text)
+              : h('span', { class: 'ci-preview' }, c.last_message_preview || 'No messages yet'),
             c.unread ? h('span', { class: 'badge' }, c.unread) : null
           ),
           h(
@@ -882,7 +980,7 @@ function renderList() {
 
 async function openContact(cid) {
   state.current = cid;
-  composerMode = 'reply';
+  composerMode = getDraft(cid)?.mode === 'note' ? 'note' : 'reply';
   socket?.emit('viewing', cid);
   history.replaceState(null, '', `#c/${cid}`);
   $('#inbox')?.classList.add('show-chat');
@@ -924,6 +1022,8 @@ function renderChat() {
   );
   renderChatHead();
   renderTimeline(true);
+  const draft = getDraft(state.current);
+  if (draft && $('#composer-input')) $('#composer-input').value = draft.text;
   updateComposerState();
 }
 
@@ -961,11 +1061,11 @@ function renderChatHead() {
       assign,
       reply ? h('button', { class: 'btn btn-sm', onclick: () => patchContact({ status: c.status === 'open' ? 'closed' : 'open' }) }, c.status === 'open' ? '✓ Close' : '↺ Reopen') : null,
       state.whatsapp.mock && reply
-        ? h('button', { class: 'icon-btn', title: 'Simulate a reply from this contact', onclick: () => openSimulator(c) }, '💬')
+        ? h('button', { class: 'icon-btn', title: 'Simulate a reply from this contact', 'aria-label': 'Simulate a reply from this contact', onclick: () => openSimulator(c) }, '💬')
         : null,
-      h('button', { class: 'icon-btn side-toggle', title: 'Contact details', onclick: () => $('#inbox').classList.toggle('show-side') }, 'ⓘ'),
-      can('export') ? h('button', { class: 'icon-btn', title: 'Export conversation', onclick: exportChat }, '⤓') : null,
-      can('contacts.delete') ? h('button', { class: 'icon-btn', title: 'Delete conversation', onclick: deleteContact }, '🗑') : null
+      h('button', { class: 'icon-btn side-toggle', title: 'Contact details', 'aria-label': 'Contact details', onclick: () => $('#inbox').classList.toggle('show-side') }, 'ⓘ'),
+      can('export') ? h('button', { class: 'icon-btn', title: 'Export conversation', 'aria-label': 'Export conversation', onclick: exportChat }, '⤓') : null,
+      can('contacts.delete') ? h('button', { class: 'icon-btn', title: 'Delete conversation', 'aria-label': 'Delete conversation', onclick: deleteContact }, '🗑') : null
     ),
     ].filter(Boolean)
   );
@@ -1109,6 +1209,7 @@ function buildComposer() {
         'data-mode': mode,
         onclick: () => {
           composerMode = mode;
+          setDraft(state.current, $('#composer-input').value, mode);
           updateComposerState();
           $('#composer-input').focus();
         },
@@ -1123,11 +1224,20 @@ function buildComposer() {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         submitComposer();
+      } else if (e.key === '/' && !e.target.value && composerMode === 'reply' && !e.ctrlKey && !e.metaKey && !e.altKey && state.canned.length) {
+        // "/" in an empty reply opens the quick replies, ready for the arrow keys.
+        e.preventDefault();
+        openQuickReplies($('#btn-quick'));
+        popoverEl?.querySelector('button')?.focus();
       }
     },
-    oninput: throttle(() => {
-      if (composerMode === 'reply') socket?.emit('typing', state.current);
-    }, 2000),
+  });
+  const typing = throttle(() => {
+    if (composerMode === 'reply') socket?.emit('typing', state.current);
+  }, 2000);
+  ta.addEventListener('input', () => {
+    setDraft(state.current, ta.value, composerMode);
+    typing();
   });
   return h(
     'div',
@@ -1141,7 +1251,7 @@ function buildComposer() {
       h(
         'div',
         { class: 'composer-tools' },
-        h('button', { class: 'btn btn-ghost btn-sm', onclick: (e) => openQuickReplies(e.currentTarget) }, '⚡ Quick replies'),
+        h('button', { class: 'btn btn-ghost btn-sm', id: 'btn-quick', title: 'Quick replies (type / in an empty reply)', onclick: (e) => openQuickReplies(e.currentTarget) }, '⚡ Quick replies'),
         h('button', { class: 'btn btn-ghost btn-sm', onclick: () => openTemplateSend() }, '📄 Template'),
         h('button', { class: 'btn btn-ghost btn-sm', onclick: () => openFollowupModal() }, '⏰ Follow-up')
       ),
@@ -1170,7 +1280,7 @@ function updateComposerState() {
       ? 'Write a note only your team can see… (Enter to save)'
       : closed
         ? 'Free-form replies are blocked until the contact writes again'
-        : 'Type a reply… (Enter to send, Shift+Enter for a new line)';
+        : 'Type a reply… (Enter to send, Shift+Enter for a new line, / for quick replies)';
   $('#btn-send').textContent = composerMode === 'note' ? 'Add note' : 'Send';
   $('#btn-send').disabled = closed;
 }
@@ -1192,6 +1302,7 @@ async function submitComposer() {
       if (m.status === 'failed') toast(`Not delivered: ${m.error}`, 'error');
     }
     ta.value = '';
+    setDraft(cid, '', composerMode);
   } catch (e) {
     toast(e.message, 'error');
   } finally {
@@ -1208,6 +1319,7 @@ function insertText(text) {
   ta.value = ta.value.slice(0, start) + text + ta.value.slice(ta.selectionEnd ?? start);
   ta.focus();
   ta.selectionStart = ta.selectionEnd = start + text.length;
+  setDraft(state.current, ta.value, composerMode);
 }
 
 function openQuickReplies(anchor) {
@@ -1474,7 +1586,7 @@ function renderSide() {
         h(
           'div',
           { style: 'min-width:0' },
-          h('div', { class: 'side-name' }, displayName(c), reply ? h('button', { class: 'icon-btn', title: 'Edit name', onclick: editName }, '✎') : null),
+          h('div', { class: 'side-name' }, displayName(c), reply ? h('button', { class: 'icon-btn', title: 'Edit name', 'aria-label': 'Edit name', onclick: editName }, '✎') : null),
           h('div', { class: 'muted' }, `+${c.wa_id}`),
           c.profile_name && c.profile_name !== c.name ? h('div', { class: 'muted small' }, `WhatsApp name: ${c.profile_name}`) : null
         )
@@ -1503,7 +1615,7 @@ function renderSide() {
                 h('span', { class: 'muted small' }, fmtDateTime(f.send_at)),
                 f.status === 'pending' && reply ? h('button', { class: 'btn btn-ghost btn-sm', onclick: () => cancelFollowup(f.id) }, 'Cancel') : null
               ),
-              h('div', { class: 'followup-body' }, f.kind === 'template' ? `📄 ${f.template_name || 'template'}` : f.body),
+              h('div', { class: 'followup-body' }, f.kind === 'template' ? `📄 ${f.template_name || 'template'}` : fillLocal(f.body || '', c, c.assignee_name || 'our team')),
               h('div', { class: 'muted small' }, f.rule_name ? `Rule: ${f.rule_name}` : f.created_by_name ? `By ${f.created_by_name}` : ''),
               f.error && f.status !== 'pending' ? h('div', { class: f.status === 'failed' ? 'followup-error' : 'muted small' }, f.error) : null
             )
