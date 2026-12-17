@@ -64,6 +64,9 @@ let composerMode = 'reply';
 let sidePending = false;
 /** File picked, pasted or dropped into the composer, waiting to be sent: { cid, file }. */
 let pendingFile = null;
+/** Message being quoted in the next reply: { cid, id }. */
+let replyTo = null;
+const REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
 
 /** Unsent composer text per conversation, kept across chat switches and reloads. */
 const DRAFTS_KEY = 'hi_drafts';
@@ -1160,23 +1163,116 @@ function statusIcon(status) {
   return h('span', { class: status === 'read' ? 'tick-read' : '', title }, icon);
 }
 
+/** Who wrote a message and a one-line summary of it, for quotes. */
+const msgAuthor = (m) =>
+  m.direction === 'in' ? displayName(state.detail.contact) : m.sender_type === 'automation' && !m.user_name ? 'Automation' : m.user_name || 'Team';
+const msgSummary = (m) => (m.body || '').replace(/\s+/g, ' ').trim() || (m.type === 'document' && m.filename ? `📎 ${m.filename}` : `[${m.type}]`);
+
+function quoteEl(id) {
+  const q = state.detail.messages.find((x) => x.id === id);
+  if (!q) return h('div', { class: 'msg-quote' }, h('span', { class: 'muted' }, 'Earlier message'));
+  return h(
+    'button',
+    {
+      class: 'msg-quote',
+      title: 'Show the original message',
+      onclick: () => {
+        const el = $(`#msg-${q.id}`);
+        if (!el) return;
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        el.classList.add('msg-flash');
+        setTimeout(() => el.classList.remove('msg-flash'), 1500);
+      },
+    },
+    h('strong', {}, msgAuthor(q)),
+    h('span', {}, msgSummary(q))
+  );
+}
+
+async function react(m, emoji) {
+  closePopover();
+  try {
+    upsertDetail('messages', await api('POST', `/messages/${m.id}/reaction`, { emoji }));
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+function startReply(m) {
+  replyTo = { cid: m.contact_id, id: m.id };
+  composerMode = 'reply';
+  updateComposerState();
+  $('#composer-input')?.focus();
+}
+
+function msgActions(m) {
+  // Only messages WhatsApp knows about can be quoted or reacted to, and only while the window is open.
+  if (!can('inbox.reply') || !m.wa_message_id || m.status === 'failed' || !state.detail.contact.window_open) return null;
+  return h(
+    'div',
+    { class: 'msg-actions' },
+    h('button', { class: 'icon-btn', title: 'Reply to this message', 'aria-label': 'Reply to this message', onclick: () => startReply(m) }, '↩'),
+    h(
+      'button',
+      {
+        class: 'icon-btn',
+        title: 'React',
+        'aria-label': 'React with an emoji',
+        onclick: (e) =>
+          openPopover(
+            e.currentTarget,
+            h(
+              'div',
+              { class: 'react-row' },
+              REACTIONS.map((r) =>
+                h('button', { class: `react-pick ${m.reaction_out === r ? 'active' : ''}`, 'aria-label': `React with ${r}`, onclick: () => react(m, m.reaction_out === r ? '' : r) }, r)
+              )
+            )
+          ),
+      },
+      '☺'
+    )
+  );
+}
+
+function reactionsEl(m) {
+  if (!m.reaction_in && !m.reaction_out) return null;
+  const mine = can('inbox.reply');
+  return h(
+    'div',
+    { class: 'msg-reactions' },
+    m.reaction_in ? h('span', { class: 'reaction', title: `${displayName(state.detail.contact)} reacted` }, m.reaction_in) : null,
+    m.reaction_out
+      ? h(
+          'button',
+          { class: 'reaction reaction-out', disabled: !mine, title: mine ? 'Your team reacted. Click to remove.' : 'Your team reacted', onclick: () => react(m, '') },
+          m.reaction_out
+        )
+      : null
+  );
+}
+
 function msgEl(m) {
   const out = m.direction === 'out';
   const auto = m.sender_type === 'automation';
   const who = !out ? null : auto ? (m.user_name ? `⏰ Scheduled by ${m.user_name}` : '🤖 Automation') : m.user_name || 'Team';
   return h(
     'div',
-    { class: `msg ${out ? 'msg-out' : 'msg-in'} ${auto ? 'msg-auto' : ''} ${m.status === 'failed' ? 'msg-failed' : ''}` },
+    { class: `msg ${out ? 'msg-out' : 'msg-in'} ${auto ? 'msg-auto' : ''} ${m.status === 'failed' ? 'msg-failed' : ''}`, id: `msg-${m.id}` },
+    out ? msgActions(m) : null,
     h(
       'div',
       { class: 'bubble' },
       who ? h('div', { class: 'msg-who' }, who) : null,
       m.template_name ? h('div', { class: 'msg-tpl' }, `📄 Template · ${m.template_name}`) : null,
+      m.reply_to_id ? quoteEl(m.reply_to_id) : null,
       mediaEl(m),
       m.body ? h('div', { class: 'msg-body' }, m.body) : !m.media_id ? h('div', { class: 'msg-body muted' }, `[${m.type}]`) : null,
       h('div', { class: 'msg-meta' }, fmtTime(m.created_at), out ? statusIcon(m.status) : null),
-      m.status === 'failed' ? h('div', { class: 'msg-error' }, `Not delivered: ${m.error || 'unknown error'}`) : null
-    )
+      m.status === 'failed' ? h('div', { class: 'msg-error' }, `Not delivered: ${m.error || 'unknown error'}`) : null,
+      reactionsEl(m)
+    ),
+    out ? null : msgActions(m)
   );
 }
 
@@ -1281,7 +1377,7 @@ function renderAttachment() {
   );
 }
 
-async function uploadAttachment(cid, file, caption) {
+async function uploadAttachment(cid, file, caption, quotedId) {
   const res = await fetch(`/api/contacts/${cid}/media`, {
     method: 'POST',
     headers: {
@@ -1290,6 +1386,7 @@ async function uploadAttachment(cid, file, caption) {
       'X-File-Type': encodeURIComponent(file.type),
       'X-File-Name': encodeURIComponent(file.name || ''),
       'X-Caption': encodeURIComponent(caption),
+      ...(quotedId ? { 'X-Reply-To': String(quotedId) } : {}),
     },
     body: file,
   });
@@ -1363,6 +1460,7 @@ function buildComposer() {
     { class: 'composer', id: 'composer' },
     h('div', { class: 'composer-tabs' }, tab('reply', 'Reply on WhatsApp'), tab('note', 'Internal note')),
     h('div', { class: 'window-banner hidden', id: 'window-banner' }),
+    h('div', { class: 'reply-bar hidden', id: 'reply-bar' }),
     h('div', { class: 'attach-chip hidden', id: 'attach-chip' }),
     ta,
     picker,
@@ -1394,6 +1492,31 @@ function updateComposerState() {
   banner.replaceChildren(
     h('span', {}, c.last_inbound_at ? 'The 24-hour reply window is closed. WhatsApp only allows an approved template until the contact replies.' : 'This contact has not messaged yet. Start with an approved template.'),
     h('button', { class: 'btn btn-sm', onclick: () => openTemplateSend() }, 'Send template')
+  );
+  // The quoted message, shown above the reply box until it is sent or dismissed.
+  const quoted = replyTo?.cid === c.id && c.window_open ? state.detail.messages.find((x) => x.id === replyTo.id) : null;
+  if (!quoted) replyTo = null;
+  const bar = $('#reply-bar');
+  bar.classList.toggle('hidden', !quoted || composerMode !== 'reply');
+  bar.replaceChildren(
+    ...(quoted
+      ? [
+          h('div', { class: 'reply-bar-text' }, h('strong', {}, `Replying to ${msgAuthor(quoted)}`), h('span', {}, msgSummary(quoted))),
+          h(
+            'button',
+            {
+              class: 'icon-btn',
+              title: 'Cancel reply',
+              'aria-label': 'Cancel reply',
+              onclick: () => {
+                replyTo = null;
+                updateComposerState();
+              },
+            },
+            '✕'
+          ),
+        ]
+      : [])
   );
   // A file only goes out as a WhatsApp reply; switching to a note keeps it waiting.
   if (pendingFile && (pendingFile.cid !== c.id || !c.window_open)) clearAttachment();
@@ -1427,17 +1550,20 @@ async function submitComposer() {
   const btn = $('#btn-send');
   if (btn.disabled) return;
   btn.disabled = true;
+  const quotedId = composerMode === 'reply' && replyTo?.cid === cid ? replyTo.id : null;
   try {
     if (attached) {
       btn.textContent = 'Sending…';
-      const m = await uploadAttachment(cid, attached, attachRule(attached)?.noCaption ? '' : text);
+      const m = await uploadAttachment(cid, attached, attachRule(attached)?.noCaption ? '' : text, quotedId);
       clearAttachment();
+      replyTo = null;
       if (state.current === cid) upsertDetail('messages', m);
       if (m.status === 'failed') toast(`Not delivered: ${m.error}`, 'error');
     } else if (composerMode === 'note') {
       upsertDetail('notes', await api('POST', `/contacts/${cid}/notes`, { body: text }));
     } else {
-      const m = await api('POST', `/contacts/${cid}/messages`, { kind: 'text', text });
+      const m = await api('POST', `/contacts/${cid}/messages`, { kind: 'text', text, ...(quotedId ? { reply_to: quotedId } : {}) });
+      if (quotedId && replyTo?.id === quotedId) replyTo = null;
       upsertDetail('messages', m);
       if (m.status === 'failed') toast(`Not delivered: ${m.error}`, 'error');
     }

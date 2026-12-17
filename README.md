@@ -42,6 +42,8 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
 - **Search** across names, phone numbers, message text and internal notes, plus filters by pipeline stage and tag.
 - **Media both ways.** Images, documents, voice notes and video from contacts are shown in the chat. The team can send images, videos, audio files and documents with the **Attach** button, by pasting, or by dropping a file on the conversation.
 
+- **Quoted replies and reactions.** Reply to a specific message so the customer sees what you are answering, and react with an emoji. Replies and reactions from contacts show on the message they belong to.
+
 ### Assignment
 - **Auto-assignment** of new conversations: round-robin, or to the agent with the fewest open chats. You can also turn it off.
 - **"Take it"** button. Whoever replies first to an unassigned chat takes it automatically.
@@ -343,6 +345,7 @@ Every incoming webhook is checked against that workspace's app secret (`X-Hub-Si
 **WhatsApp rules the app follows**
 - **24-hour window:** free-form replies are only allowed within 24 hours of the contact's last message. After that, only approved templates can be sent, and the composer switches to templates automatically.
 - **Starting a conversation:** the business must open it with an approved template.
+- **Replies and reactions:** only inside the 24-hour window, and only on messages WhatsApp has received. Each side has one reaction per message.
 - **Files:** only inside the 24-hour window, and only the types and sizes WhatsApp accepts: JPEG or PNG images up to 5 MB, MP4 or 3GPP video and audio up to 16 MB, and PDF, Word, Excel, PowerPoint or text documents (capped at 16 MB here). Audio has no caption.
 
 ---
@@ -488,14 +491,15 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 | PATCH | `/contacts/:id` | `inbox.reply` | Name, stage, tags, status, assignee |
 | DELETE | `/contacts/:id` | `contacts.delete` | Delete a conversation |
 | POST | `/contacts/:id/read` | `inbox.reply` | Mark as read (also sends a WhatsApp read receipt) |
-| POST | `/contacts/:id/messages` | `inbox.reply` | Send text or a template |
+| POST | `/contacts/:id/messages` | `inbox.reply` | Send text or a template. `reply_to` (a message id) quotes that message |
 | POST | `/contacts/:id/media` | `inbox.reply` | Send a file. The body is the raw file; `X-File-Type`, `X-File-Name` and `X-Caption` headers (URL-encoded) carry its type, name and caption |
 | POST | `/contacts/:id/notes` | `inbox.reply` | Add an internal note |
 | POST | `/contacts/:id/followups` | `inbox.reply` | Schedule a follow-up |
 | DELETE | `/followups/:id` | `inbox.reply` | Cancel a follow-up |
 | GET | `/contacts/:id/export` | `export` | Text transcript |
+| POST | `/messages/:id/reaction` | `inbox.reply` | React with `emoji`; an empty value removes the team's reaction |
 | GET | `/media/:mediaId` | signed in | Media proxy (received files are fetched from Meta with the workspace token; sent files come from `media_files`) |
-| POST | `/dev/simulate` | `inbox.reply` | Demo mode: simulate an incoming message |
+| POST | `/dev/simulate` | `inbox.reply` | Demo mode: simulate an incoming message. With `reply_to` it quotes a message; with `react_to` and `emoji` it is a reaction |
 
 **Settings and automation**
 

@@ -295,6 +295,13 @@ const MIGRATIONS = [
   );
   CREATE INDEX media_files_ws ON media_files (workspace_id);
   `,
+
+  // 5: quoted replies and emoji reactions. WhatsApp allows one reaction per side on a message.
+  `
+  ALTER TABLE messages ADD COLUMN reply_to_id BIGINT REFERENCES messages(id) ON DELETE SET NULL;
+  ALTER TABLE messages ADD COLUMN reaction_in TEXT;
+  ALTER TABLE messages ADD COLUMN reaction_out TEXT;
+  `,
 ];
 
 export async function migrate() {

@@ -119,7 +119,7 @@ export function mediaTypeFor(mime, size) {
  * Send a text, template or media message and record it. For kind "media", pass
  * media: { buffer, mime, filename } and an optional caption in `text`.
  */
-export async function sendMessage(ws, { contactId, kind = 'text', text, template, params = [], media, userId = null, senderType = 'user' }) {
+export async function sendMessage(ws, { contactId, kind = 'text', text, template, params = [], media, replyToId = null, userId = null, senderType = 'user' }) {
   const access = await workspaceAccess(ws);
   if (!access.ok) throw httpError(402, 'Sending is paused: this workspace has no active plan.');
   const c = await getContact(ws, contactId);
@@ -136,6 +136,13 @@ export async function sendMessage(ws, { contactId, kind = 'text', text, template
     }
   } else if (!template) {
     throw httpError(400, 'Template is required');
+  }
+
+  // Quoting a message: it must be in this conversation and known to WhatsApp.
+  let quoted = null;
+  if (replyToId && kind !== 'template') {
+    quoted = await get('SELECT id, wa_message_id FROM messages WHERE workspace_id = ? AND contact_id = ? AND id = ?', ws, contactId, replyToId);
+    if (!quoted?.wa_message_id) throw httpError(400, 'That message can no longer be replied to');
   }
 
   const body = kind === 'template' ? renderTemplate(template.body, params) : text || '';
@@ -155,8 +162,8 @@ export async function sendMessage(ws, { contactId, kind = 'text', text, template
     mediaId = `local:${file.id}`;
   }
   const { id } = await get(
-    `INSERT INTO messages (workspace_id, contact_id, direction, type, body, media_id, media_mime, filename, status, sender_type, user_id, template_name, created_at)
-     VALUES (?, ?, 'out', ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?) RETURNING id`,
+    `INSERT INTO messages (workspace_id, contact_id, direction, type, body, media_id, media_mime, filename, status, sender_type, user_id, template_name, reply_to_id, created_at)
+     VALUES (?, ?, 'out', ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?) RETURNING id`,
     ws,
     contactId,
     type,
@@ -167,6 +174,7 @@ export async function sendMessage(ws, { contactId, kind = 'text', text, template
     senderType,
     userId,
     kind === 'template' ? template.name : null,
+    quoted?.id || null,
     ts
   );
   await run(
@@ -186,8 +194,8 @@ export async function sendMessage(ws, { contactId, kind = 'text', text, template
       kind === 'template'
         ? await wa.sendTemplate(acct, c.wa_id, template.name, template.language, params)
         : kind === 'media'
-          ? await wa.sendMedia(acct, c.wa_id, type, { ...media, caption: body })
-          : await wa.sendText(acct, c.wa_id, text);
+          ? await wa.sendMedia(acct, c.wa_id, type, { ...media, caption: body, replyTo: quoted?.wa_message_id })
+          : await wa.sendText(acct, c.wa_id, text, quoted?.wa_message_id);
     // A status webhook may already have arrived; only move forward from "queued".
     await run(
       "UPDATE messages SET wa_message_id = ?, status = CASE WHEN status = 'queued' THEN 'sent' ELSE status END WHERE id = ?",
@@ -202,6 +210,24 @@ export async function sendMessage(ws, { contactId, kind = 'text', text, template
   const msg = await messageRow(ws, id);
   emit(ws, 'message:update', msg);
   return msg;
+}
+
+/** The team reacts to a message with an emoji; an empty emoji removes the reaction. */
+export async function reactToMessage(ws, { messageId, emoji }) {
+  const access = await workspaceAccess(ws);
+  if (!access.ok) throw httpError(402, 'Sending is paused: this workspace has no active plan.');
+  const m = await get('SELECT id, contact_id, wa_message_id, reaction_out FROM messages WHERE workspace_id = ? AND id = ?', ws, messageId);
+  if (!m) throw httpError(404, 'Message not found');
+  if (!m.wa_message_id) throw httpError(400, 'This message was not delivered to WhatsApp, so it cannot get a reaction');
+  const c = await getContact(ws, m.contact_id);
+  if (!c.window_open) throw httpError(409, 'The 24-hour reply window is closed. Reactions are only possible while it is open.');
+  if ((m.reaction_out || '') !== (emoji || '')) {
+    await wa.sendReaction(await wa.getAccount(ws), c.wa_id, m.wa_message_id, emoji);
+    await run('UPDATE messages SET reaction_out = ? WHERE id = ?', emoji || null, m.id);
+  }
+  const row = await messageRow(ws, m.id);
+  emit(ws, 'message:update', row);
+  return row;
 }
 
 function simulateReceipts(ws, waMessageId) {
@@ -278,10 +304,24 @@ export async function handleInbound(ws, { waId, profileName, msg }) {
     ts
   );
 
+  // A reaction is shown on the message it belongs to, not as a message of its own: no unread
+  // count and no automations. If we don't have that message, it is stored as a line of text below.
+  const byWaId = (waMessageId) =>
+    waMessageId ? get('SELECT id FROM messages WHERE workspace_id = ? AND contact_id = ? AND wa_message_id = ?', ws, c.id, waMessageId) : null;
+  if (msg.type === 'reaction') {
+    const target = await byWaId(msg.reaction?.message_id);
+    if (target) {
+      await run('UPDATE messages SET reaction_in = ? WHERE id = ?', msg.reaction.emoji || null, target.id);
+      emit(ws, 'message:update', await messageRow(ws, target.id));
+      return null;
+    }
+  }
+  const replyTo = await byWaId(msg.context?.id);
+
   const p = parseIncoming(msg);
   const inserted = await get(
-    `INSERT INTO messages (workspace_id, contact_id, direction, type, body, media_id, media_mime, filename, wa_message_id, status, sender_type, created_at)
-     VALUES (?, ?, 'in', ?, ?, ?, ?, ?, ?, 'received', 'contact', ?)
+    `INSERT INTO messages (workspace_id, contact_id, direction, type, body, media_id, media_mime, filename, wa_message_id, reply_to_id, status, sender_type, created_at)
+     VALUES (?, ?, 'in', ?, ?, ?, ?, ?, ?, ?, 'received', 'contact', ?)
      ON CONFLICT (workspace_id, wa_message_id) DO NOTHING RETURNING id`,
     ws,
     c.id,
@@ -291,6 +331,7 @@ export async function handleInbound(ws, { waId, profileName, msg }) {
     p.media_mime,
     p.filename,
     msg.id || null,
+    replyTo?.id || null,
     ts
   );
   if (!inserted) return null; // duplicate delivery from Meta

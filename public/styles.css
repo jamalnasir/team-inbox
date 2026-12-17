@@ -223,6 +223,29 @@ textarea.input { resize: vertical; min-height: 70px; }
 .msg-meta { font-size: 11px; color: var(--muted); text-align: right; margin-top: 2px; display: flex; gap: 4px; justify-content: flex-end; }
 .tick-read { color: #2f80ed; }
 .msg-error { font-size: 12px; color: var(--danger); margin-top: 4px; }
+.msg { align-items: center; gap: 4px; }
+.msg-actions { display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
+.msg:hover .msg-actions, .msg:focus-within .msg-actions { opacity: 1; }
+@media (hover: none) { .msg-actions { opacity: 0.7; } }
+.msg-quote {
+  display: flex; flex-direction: column; gap: 1px; width: 100%; text-align: left; font-size: 12px; cursor: pointer;
+  border: none; border-left: 3px solid var(--primary); border-radius: 5px; background: rgba(16, 24, 40, 0.06); padding: 4px 8px; margin-bottom: 4px;
+}
+.msg-quote strong { color: var(--primary); }
+.msg-quote span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.msg-flash .bubble { box-shadow: 0 0 0 3px var(--primary); transition: box-shadow 0.2s; }
+.msg-reactions { display: flex; gap: 4px; margin: 4px 0 -12px; }
+.msg-out .msg-reactions { justify-content: flex-end; }
+.reaction { background: var(--panel); border: 1px solid var(--line-strong); border-radius: 999px; padding: 1px 6px; font-size: 13px; line-height: 1.4; }
+button.reaction:not(:disabled) { cursor: pointer; }
+.msg:has(.msg-reactions) { margin-bottom: 8px; }
+.react-row { display: flex; gap: 2px; }
+.react-pick { border: none; background: none; font-size: 20px; padding: 4px 6px; border-radius: 8px; cursor: pointer; }
+.react-pick:hover, .react-pick:focus-visible, .react-pick.active { background: var(--primary-soft); }
+.reply-bar { display: flex; align-items: center; gap: 8px; border-left: 3px solid var(--primary); background: var(--bg); border-radius: 6px; padding: 5px 8px; margin-bottom: 6px; font-size: 13px; }
+.reply-bar-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.reply-bar-text strong { color: var(--primary); font-size: 12px; }
+.reply-bar-text span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .media-img { max-width: 100%; max-height: 320px; border-radius: 6px; display: block; margin-bottom: 4px; cursor: zoom-in; }
 .media-file {
   display: flex; gap: 6px; align-items: center; background: rgba(0,0,0,.04); border: none; border-radius: 6px;
@@ -366,3 +389,4 @@ ol.steps { padding-left: 20px; line-height: 1.7; margin: 0; }
   .settings-body { padding: 16px; }
   .chat-actions select { min-width: 0; }
 }
+.popover:has(.react-row) { width: auto; }

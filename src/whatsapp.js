@@ -124,7 +124,13 @@ async function send(acct, payload) {
   return data.messages?.[0]?.id || null;
 }
 
-export const sendText = (acct, to, body) => send(acct, { to, type: 'text', text: { body, preview_url: true } });
+/** `replyTo` is the WhatsApp id of the message being quoted. */
+const context = (replyTo) => (replyTo ? { context: { message_id: replyTo } } : {});
+
+export const sendText = (acct, to, body, replyTo) => send(acct, { to, type: 'text', text: { body, preview_url: true }, ...context(replyTo) });
+
+/** React to a message with an emoji. An empty emoji removes the reaction. */
+export const sendReaction = (acct, to, messageId, emoji) => send(acct, { to, type: 'reaction', reaction: { message_id: messageId, emoji: emoji || '' } });
 
 export const sendTemplate = (acct, to, name, language, params = []) =>
   send(acct, {
@@ -165,13 +171,13 @@ export async function uploadMedia(acct, { buffer, mime, filename }) {
 }
 
 /** Send an image, video, audio file or document. In demo mode (no account) nothing is uploaded. */
-export async function sendMedia(acct, to, type, { buffer, mime, filename, caption }) {
+export async function sendMedia(acct, to, type, { buffer, mime, filename, caption, replyTo }) {
   if (!acct) return send(acct, {});
   const id = await uploadMedia(acct, { buffer, mime, filename });
   const media = { id };
   if (caption && type !== 'audio') media.caption = caption;
   if (type === 'document' && filename) media.filename = filename;
-  return send(acct, { to, type, [type]: media });
+  return send(acct, { to, type, [type]: media, ...context(replyTo) });
 }
 
 export async function markRead(acct, waMessageId) {

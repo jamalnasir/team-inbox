@@ -30,7 +30,7 @@ import {
   listWorkspacesForPlatform,
 } from './billing.js';
 import { now, httpError, str, toId, templateParamCount, normalizePhone } from './util.js';
-import { getContact, serializeContact, pushContact, logEvent, sendMessage, noteRow, followupRow, contactName, MAX_UPLOAD_BYTES } from './messaging.js';
+import { getContact, serializeContact, pushContact, logEvent, sendMessage, noteRow, followupRow, contactName, MAX_UPLOAD_BYTES, reactToMessage } from './messaging.js';
 import { scheduleNoReplyFollowups, validateBusinessHours } from './automation.js';
 import { processMessage } from './webhook.js';
 import { seedWorkspace } from './seed.js';
@@ -584,7 +584,8 @@ r.post(
       msg = await sendMessage(req.ws, { contactId: id, kind: 'template', template: t, params: templateParams(t, req.body.params), userId: req.user.id });
     } else {
       const text = str(req.body.text, 'Message', { required: true, max: 4096 });
-      msg = await sendMessage(req.ws, { contactId: id, text, userId: req.user.id });
+      const replyToId = req.body.reply_to ? toId(req.body.reply_to, 'reply_to') : null;
+      msg = await sendMessage(req.ws, { contactId: id, text, replyToId, userId: req.user.id });
     }
     if (msg.status !== 'failed') await afterAgentSend(req.ws, id, req.user);
     res.json(msg);
@@ -611,9 +612,24 @@ r.post(
     // Keep only the base name, without control characters.
     const filename = (str(header(req, 'X-File-Name'), 'File name', { max: 240 }) || '').replace(/[\u0000-\u001f]/g, '').split(/[\\/]/).pop() || null;
     const caption = str(header(req, 'X-Caption'), 'Caption', { max: 1024 }) || '';
-    const msg = await sendMessage(req.ws, { contactId: id, kind: 'media', text: caption, media: { buffer: req.body, mime, filename }, userId: req.user.id });
+    const replyToId = req.get('X-Reply-To') ? toId(req.get('X-Reply-To'), 'reply_to') : null;
+    const msg = await sendMessage(req.ws, { contactId: id, kind: 'media', text: caption, media: { buffer: req.body, mime, filename }, replyToId, userId: req.user.id });
     if (msg.status !== 'failed') await afterAgentSend(req.ws, id, req.user);
     res.json(msg);
+  })
+);
+
+// React to a message with an emoji; an empty emoji removes the team's reaction.
+r.post(
+  '/messages/:id/reaction',
+  requirePerm('inbox.reply'),
+  ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const m = await get('SELECT contact_id FROM messages WHERE workspace_id = ? AND id = ?', req.ws, id);
+    if (!m) throw httpError(404, 'Message not found');
+    await requireContact(req, m.contact_id);
+    const emoji = str(req.body.emoji, 'Emoji', { max: 16 }) || '';
+    res.json(await reactToMessage(req.ws, { messageId: id, emoji }));
   })
 );
 
@@ -1060,8 +1076,17 @@ r.post(
     if (await wa.getAccount(req.ws)) throw httpError(403, 'Simulation is only available before a WhatsApp number is connected');
     const waId = normalizePhone(req.body.phone);
     if (waId.length < 8 || waId.length > 15) throw httpError(400, 'Enter a phone number with country code');
-    const text = str(req.body.text, 'Message', { required: true, max: 4096 });
-    const msg = { id: `sim.${crypto.randomUUID()}`, from: waId, timestamp: String(Math.floor(now() / 1000)), type: 'text', text: { body: text } };
+    // Optional, for trying out replies and reactions: reply_to / react_to are message ids in this workspace.
+    const waIdOf = async (v) => (v ? (await get('SELECT wa_message_id FROM messages WHERE workspace_id = ? AND id = ?', req.ws, toId(v)))?.wa_message_id : null);
+    const base = { id: `sim.${crypto.randomUUID()}`, from: waId, timestamp: String(Math.floor(now() / 1000)) };
+    let msg;
+    if (req.body.react_to) {
+      msg = { ...base, type: 'reaction', reaction: { message_id: await waIdOf(req.body.react_to), emoji: str(req.body.emoji, 'Emoji', { max: 16 }) || '' } };
+    } else {
+      const text = str(req.body.text, 'Message', { required: true, max: 4096 });
+      const quoted = await waIdOf(req.body.reply_to);
+      msg = { ...base, type: 'text', text: { body: text }, ...(quoted ? { context: { id: quoted } } : {}) };
+    }
     const result = await processMessage(req.ws, waId, str(req.body.name, 'Name', { max: 120 }), msg);
     res.json({ ok: true, contactId: result?.contact.id });
   })
