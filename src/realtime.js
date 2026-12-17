@@ -1,6 +1,7 @@
 // Live updates. Each workspace has its own Socket.IO room; nothing crosses workspaces.
 import { Server } from 'socket.io';
 import { get } from './db.js';
+import { forwardEvent } from './integrations.js';
 
 let io;
 // socket.id -> { ws, id, name, contactId, limited }
@@ -65,6 +66,7 @@ const CONTACT_EVENTS = new Set(['contact:update', 'message:new', 'message:update
 
 /** Push an event to everyone signed in to one workspace (respecting what each role may see). */
 export function emit(ws, event, data) {
+  forwardEvent(ws, event, data); // outgoing webhooks
   if (!io) return;
   const limited = CONTACT_EVENTS.has(event) ? [...sockets].filter(([, e]) => e.ws === ws && e.limited) : [];
   if (!limited.length) return io.to(room(ws)).emit(event, data);

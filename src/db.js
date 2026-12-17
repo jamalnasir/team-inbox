@@ -373,6 +373,36 @@ const MIGRATIONS = [
     WHERE status = 'open' AND last_inbound_at IS NOT NULL AND last_inbound_at > COALESCE(last_outbound_at, 0);
   CREATE INDEX contacts_sla_due ON contacts (sla_due_at) WHERE sla_due_at IS NOT NULL AND sla_alerted_at IS NULL;
   `,
+
+  // 11: integrations. API keys act as the user who created them (only a hash is stored);
+  // webhooks receive workspace events, signed with a secret that is stored encrypted.
+  `
+  CREATE TABLE api_keys (
+    id BIGSERIAL PRIMARY KEY,
+    workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    hint TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    last_used_at BIGINT
+  );
+  CREATE INDEX api_keys_ws ON api_keys (workspace_id);
+  CREATE TABLE webhooks (
+    id BIGSERIAL PRIMARY KEY,
+    workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    events JSONB NOT NULL DEFAULT '[]',
+    secret TEXT NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    failures INT NOT NULL DEFAULT 0,
+    last_status INT,
+    last_error TEXT,
+    last_delivery_at BIGINT,
+    created_at BIGINT NOT NULL
+  );
+  CREATE INDEX webhooks_ws ON webhooks (workspace_id);
+  `,
 ];
 
 export async function migrate() {

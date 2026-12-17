@@ -2292,6 +2292,7 @@ function settingsTabs() {
     ['automation', 'Automation', 'settings'],
     ['broadcasts', 'Broadcasts', 'broadcasts'],
     ['contacts', 'Contacts', 'contacts.manage'],
+    ['integrations', 'Integrations', 'integrations'],
     ['rules', 'Rules & follow-ups', 'automations'],
     ['templates', 'Templates', null],
     ['canned', 'Quick replies', null],
@@ -2341,6 +2342,7 @@ async function renderSettingsTab() {
     team: tabTeam,
     automation: tabAutomation,
     contacts: tabContacts,
+    integrations: tabIntegrations,
     broadcasts: tabBroadcasts,
     rules: tabRules,
     templates: tabTemplates,
@@ -2728,6 +2730,171 @@ function openBroadcastModal(optOut) {
       },
     ],
   });
+}
+
+async function tabIntegrations() {
+  const d = await api('GET', '/integrations');
+  const reload = () => renderSettingsTab();
+  // A key or secret is shown once, right after it is made.
+  const showOnce = (title, label, value, note) =>
+    modal({
+      title,
+      body: h('div', {}, h('div', { class: 'callout' }, 'Copy it now. For safety it is not shown again.'), copyRow(label, value), h('p', { class: 'muted small' }, note)),
+      actions: [{ label: 'I have copied it', primary: true }],
+    });
+
+  const newKey = () => {
+    const name = h('input', { class: 'input', maxlength: '60', placeholder: 'e.g. CRM sync' });
+    modal({
+      title: 'New API key',
+      body: h('div', {}, field('Name', name, 'What will use this key? Only your team sees the name.'), h('p', { class: 'muted small' }, `The key acts as you (${state.user.name}, ${roleLabel(state.user.role)}): it can do what you can do in the inbox, and stops working if your account is deactivated. It cannot manage the team, billing, the WhatsApp connection or integrations.`)),
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Create key',
+          primary: true,
+          onClick: async () => {
+            const r = await api('POST', '/api-keys', { name: name.value });
+            await reload();
+            setTimeout(() => showOnce('Your new API key', 'Key', r.key, `Send it as "Authorization: Bearer <key>" to ${d.api_url}.`));
+          },
+        },
+      ],
+    });
+  };
+
+  const hookModal = (hook) => {
+    const url = h('input', { class: 'input', type: 'url', value: hook?.url || '', placeholder: 'https://example.com/hooks/team-inbox' });
+    const boxes = Object.entries(d.events).map(([key, text]) => ({ key, el: h('input', { type: 'checkbox', checked: hook ? hook.events.includes(key) : key === 'message.received' }), text }));
+    modal({
+      title: hook ? 'Edit webhook' : 'New webhook',
+      wide: true,
+      body: h(
+        'div',
+        {},
+        field('Address', url, 'We send a POST request with a JSON body here each time one of the chosen events happens.'),
+        h('div', { class: 'field' }, h('span', {}, 'Events'), boxes.map((b) => h('label', { class: 'check' }, b.el, h('span', {}, h('code', {}, b.key), ` ${b.text}`)))),
+        hook && !hook.active ? h('div', { class: 'callout' }, 'This webhook is switched off. Saving switches it back on.') : null
+      ),
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Save',
+          primary: true,
+          onClick: async () => {
+            const body = { url: url.value.trim(), events: boxes.filter((b) => b.el.checked).map((b) => b.key) };
+            const r = await api(hook ? 'PUT' : 'POST', hook ? `/webhooks/${hook.id}` : '/webhooks', body);
+            await reload();
+            if (!hook) setTimeout(() => showOnce('Webhook signing secret', 'Secret', r.secret, 'Every request carries an X-TeamInbox-Signature header: "sha256=" followed by the HMAC-SHA256 of the request body, made with this secret. Check it to be sure a request really comes from here.'));
+          },
+        },
+      ],
+    });
+  };
+
+  const keyRow = (k) =>
+    h(
+      'div',
+      { class: 'list-item' },
+      h(
+        'div',
+        { class: 'li-main' },
+        h('div', { class: 'li-title' }, k.name, k.user_active ? null : h('span', { class: 'pill pill-cancelled' }, 'Not working: owner deactivated')),
+        h('div', { class: 'li-sub' }, `${k.hint} · acts as ${k.user_name} (${roleLabel(k.user_role)}) · created ${fmtDateTime(k.created_at)} · ${k.last_used_at ? `last used ${fmtDateTime(k.last_used_at)}` : 'never used'}`)
+      ),
+      h(
+        'div',
+        { class: 'li-actions' },
+        h(
+          'button',
+          {
+            class: 'btn btn-ghost btn-sm',
+            onclick: async () => {
+              if (!(await confirmModal('Revoke this key?', `"${k.name}" stops working at once. Anything still using it will get errors.`, 'Revoke'))) return;
+              await api('DELETE', `/api-keys/${k.id}`).catch((e) => toast(e.message, 'error'));
+              reload();
+            },
+          },
+          'Revoke'
+        )
+      )
+    );
+
+  const hookRow = (w) =>
+    h(
+      'div',
+      { class: 'list-item' },
+      h(
+        'div',
+        { class: 'li-main' },
+        h('div', { class: 'li-title' }, h('span', { class: 'hook-url' }, w.url), h('span', { class: `pill ${w.active ? 'pill-sent' : 'pill-cancelled'}` }, w.active ? 'On' : 'Off')),
+        h(
+          'div',
+          { class: 'li-sub' },
+          [
+            w.events.join(', '),
+            w.last_delivery_at
+              ? `Last delivery ${fmtDateTime(w.last_delivery_at)}: ${w.last_error ? `failed (${w.last_error})` : `OK (${w.last_status})`}${w.failures ? `, ${w.failures} failure${w.failures === 1 ? '' : 's'} in a row` : ''}`
+              : 'Nothing delivered yet',
+          ].join('\n')
+        )
+      ),
+      h(
+        'div',
+        { class: 'li-actions' },
+        h(
+          'button',
+          {
+            class: 'btn btn-ghost btn-sm',
+            onclick: async (e) => {
+              const btn = e.currentTarget;
+              btn.disabled = true;
+              try {
+                const r = await api('POST', `/webhooks/${w.id}/test`);
+                toast(r.ok ? `Test delivered: the address answered ${r.status}` : `Test failed: ${r.error}`, r.ok ? '' : 'error');
+              } catch (ex) {
+                toast(ex.message, 'error');
+              }
+              reload();
+            },
+          },
+          'Send test'
+        ),
+        h('button', { class: 'btn btn-ghost btn-sm', onclick: () => hookModal(w) }, 'Edit'),
+        h(
+          'button',
+          {
+            class: 'btn btn-ghost btn-sm',
+            onclick: async () => {
+              if (!(await confirmModal('Delete this webhook?', `Events will no longer be sent to ${w.url}.`, 'Delete'))) return;
+              await api('DELETE', `/webhooks/${w.id}`).catch((e) => toast(e.message, 'error'));
+              reload();
+            },
+          },
+          'Delete'
+        )
+      )
+    );
+
+  return [
+    h('h2', {}, 'Integrations'),
+    h('p', { class: 'muted' }, 'Connect the inbox to your CRM, an automation tool such as n8n or Zapier, or your own software.'),
+    h(
+      'div',
+      { class: 'card' },
+      h('div', { class: 'card-head' }, h('h3', {}, 'API keys'), h('button', { class: 'btn btn-primary btn-sm', onclick: newKey }, '+ New key')),
+      h('p', { class: 'muted small', style: 'margin-top:0' }, 'Let other software read conversations, send messages and update contacts through the same API this app uses.'),
+      copyRow('API address', d.api_url),
+      d.api_keys.length ? d.api_keys.map(keyRow) : h('div', { class: 'muted', style: 'margin-top:10px' }, 'No API keys yet.')
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h('div', { class: 'card-head' }, h('h3', {}, 'Webhooks'), h('button', { class: 'btn btn-primary btn-sm', onclick: () => hookModal() }, '+ New webhook')),
+      h('p', { class: 'muted small', style: 'margin-top:0' }, 'Have an address of yours called when something happens here, such as a new message. A webhook that fails 20 times in a row is switched off.'),
+      d.webhooks.length ? d.webhooks.map(hookRow) : h('div', { class: 'muted' }, 'No webhooks yet.')
+    ),
+  ];
 }
 
 function downloadBlob(blob, filename) {

@@ -24,6 +24,7 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
 - [Architecture](#architecture)
 - [Data model](#data-model)
 - [REST API](#rest-api)
+- [API keys and webhooks](#api-keys-and-webhooks)
 - [Security](#security)
 - [Deployment](#deployment)
 - [Scaling](#scaling)
@@ -77,6 +78,10 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
 - **Results per broadcast:** sent, delivered, read, replied and failed, with the reasons for failures.
 - **Opt-out.** Contacts tagged `opt-out` never receive a broadcast. A keyword rule can add that tag when someone writes STOP.
 - **Safe to run.** Messages go out in the background at about 10 a second, a running broadcast can be stopped, and nobody is sent the same broadcast twice.
+
+### Integrations
+- **API keys.** Other software can use the same REST API as the web app: read conversations, send messages, update contacts. A key acts as the person who created it and is shown once.
+- **Webhooks.** Call an address of yours when a contact writes, a message is sent or changes, or a conversation changes. Every request is signed.
 
 ### Team and SaaS
 - **Email invites and password reset.** New team members get a link to choose their own password, and anyone can reset a forgotten password from the sign-in page. Without a mail server, admins get the invite link to pass on themselves.
@@ -175,6 +180,7 @@ On phones, or whenever the full top bar doesn't fit, it switches to a compact fo
 | Delete a conversation | ✓ | ✓ | | | | |
 | Contact fields, import and export of contacts | ✓ | ✓ | ✓ | | | |
 | Broadcasts | ✓ | ✓ | ✓ | | | |
+| API keys and webhooks | ✓ | ✓ | | | | |
 | Manage quick replies | ✓ | ✓ | ✓ | ✓ | | |
 | Dashboard | ✓ | ✓ | ✓ | | | ✓ |
 | Automations and rules | ✓ | ✓ | ✓ | | | |
@@ -474,6 +480,8 @@ stripe listen --forward-to localhost:3000/stripe/webhook
 | `rules` | Message rules (keywords, conditions, actions) and "no reply" follow-up rules. |
 | `broadcasts` | Broadcasts: name, template, variables, audience filter, status. |
 | `broadcast_recipients` | One row per contact in a broadcast: status, the message sent, error. |
+| `api_keys` | API keys: name, a hash of the key, the user it acts as, last use. |
+| `webhooks` | Outgoing webhooks: address, events, encrypted signing secret, last delivery result. |
 | `followups` | Scheduled messages: send time, text or template, status, cancel-on-reply. |
 | `canned` | Quick replies. |
 | `settings` | Per-workspace settings as JSON: stages, automation texts, business hours, industry and so on. |
@@ -534,6 +542,15 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 | GET | `/media/:mediaId` | signed in | Media proxy (received files are fetched from Meta with the workspace token; sent files come from `media_files`) |
 | POST | `/dev/simulate` | `inbox.reply` | Demo mode: simulate an incoming message. With `reply_to` it quotes a message; with `react_to` and `emoji` it is a reaction |
 
+**Integrations**
+
+| Method | Path | Permission | Description |
+| --- | --- | --- | --- |
+| GET | `/integrations` | `integrations` | API keys (without the keys), webhooks, available events |
+| POST / DELETE | `/api-keys`, `/api-keys/:id` | `integrations` | Create (returns the key once) and revoke |
+| POST / PUT / DELETE | `/webhooks`, `/webhooks/:id` | `integrations` | Create (returns the signing secret once), change and delete |
+| POST | `/webhooks/:id/test` | `integrations` | Send a `ping` event now and report the answer |
+
 **Broadcasts**
 
 | Method | Path | Permission | Description |
@@ -578,6 +595,47 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 
 ---
 
+## API keys and webhooks
+
+Admins manage both in **Settings → Integrations**.
+
+**API keys**
+
+Send the key as a bearer token to any endpoint in [REST API](#rest-api):
+
+```powershell
+curl -H "Authorization: Bearer tik_your_key" https://your-app.example.com/api/contacts?filter=open
+```
+
+- A key acts as the team member who created it: same workspace, same role. It stops working when that person is deactivated.
+- Keys can't manage the team, billing, the WhatsApp connection or integrations.
+- Each key is limited to 120 requests a minute. A workspace can have 20 keys.
+- The key is shown once. Only a hash is stored.
+
+**Webhooks**
+
+Each webhook has an address and a choice of events:
+
+| Event | When | `data` |
+| --- | --- | --- |
+| `message.received` | A contact sent a message | The message |
+| `message.sent` | The team or an automation sent a message | The message |
+| `message.updated` | A message was delivered, read, failed, or got a reaction | The message |
+| `contact.updated` | A conversation was created or changed (stage, tags, fields, assignee, status) | The contact |
+
+The request is a `POST` with a JSON body:
+
+```json
+{ "id": "…", "event": "message.received", "workspace_id": 1, "created_at": "2026-01-01T12:00:00.000Z", "data": { } }
+```
+
+- **Signature:** the `X-TeamInbox-Signature` header is `sha256=` followed by the HMAC-SHA256 of the raw body, made with the webhook's signing secret. The secret is shown once when the webhook is created and stored encrypted.
+- **Retries:** a delivery that fails or takes longer than 10 seconds is tried again after 5 and 30 seconds. After 20 failed events in a row the webhook is switched off; saving it switches it back on.
+- **Addresses** must be public HTTPS in production. Private and internal addresses are refused and redirects are not followed, so a workspace can't use webhooks to reach your own network. Plain `http://` and local addresses are allowed outside production for testing.
+- Deliveries are held in memory, not in a queue: events from the moments around a restart can be lost.
+
+---
+
 ## Security
 
 - **Tenant isolation:** every query is scoped by `workspace_id`, and Socket.IO rooms are per workspace.
@@ -611,7 +669,7 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 ## Scaling
 
 - **Several app instances** can share one database: migrations take a lock, and the follow-up queue uses `FOR UPDATE SKIP LOCKED`.
-- **Live updates across instances** need the Socket.IO Redis adapter. Sign-in rate limits are kept in memory, so move them to Redis too.
+- **Live updates across instances** need the Socket.IO Redis adapter. Sign-in and API-key rate limits are kept in memory, so move them to Redis too.
 - **High volume:** webhooks answer Meta immediately and process afterwards. At high volume, move processing to a job queue.
 - **Sent files** are stored in Postgres (`media_files`). That is fine for a small team; at volume, move them to object storage such as S3.
 

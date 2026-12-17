@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import { get, run, tx, getPlatformSetting, setPlatformSetting } from './db.js';
 import { now } from './util.js';
 import { randomToken } from './secrets.js';
+import { looksLikeApiKey, userForApiKey } from './integrations.js';
 
 let secret;
 
@@ -103,7 +104,17 @@ export async function consumeLinkToken(token, { password, name }) {
 export async function requireAuth(req, res, next) {
   try {
     const header = req.get('authorization') || '';
-    const user = await userFromToken(header.startsWith('Bearer ') ? header.slice(7) : null);
+    const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+    let user;
+    if (looksLikeApiKey(token)) {
+      // An API key acts as the team member who created it.
+      const hit = await userForApiKey(token);
+      if (!hit) return res.status(401).json({ error: 'This API key is not valid' });
+      user = publicUser(hit.user);
+      req.apiKeyId = hit.keyId;
+    } else {
+      user = await userFromToken(token);
+    }
     if (!user) return res.status(401).json({ error: 'Please sign in again' });
     req.user = user;
     req.ws = user.workspace_id;
@@ -122,11 +133,12 @@ export async function requireAuth(req, res, next) {
 //   contacts.delete    delete a conversation for good
 //   contacts.manage    define contact fields, import and export the contact list
 //   broadcasts         send a template to many contacts at once
+//   integrations       create API keys and outgoing webhooks
 //   canned             create and edit quick replies (everyone can use them)
 //   reports            dashboard
 //   automations, templates, settings (workspace settings + WhatsApp connection), team, billing
 const ALL_PERMISSIONS = [
-  'inbox.all', 'inbox.reply', 'inbox.assign', 'export', 'contacts.delete', 'contacts.manage', 'broadcasts', 'canned', 'reports',
+  'inbox.all', 'inbox.reply', 'inbox.assign', 'export', 'contacts.delete', 'contacts.manage', 'broadcasts', 'integrations', 'canned', 'reports',
   'automations', 'templates', 'settings', 'team', 'billing',
 ];
 

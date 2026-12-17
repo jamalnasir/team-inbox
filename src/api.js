@@ -24,6 +24,7 @@ import { emit, disconnect } from './realtime.js';
 import { mailMode, sendPasswordReset, sendInvite } from './email.js';
 import { parseCsv, toCsv, unguard } from './csv.js';
 import { recomputeSla, CLEAR_WAITING } from './sla.js';
+import { WEBHOOK_EVENTS, createApiKey, listApiKeys, listWebhooks, createWebhook, checkWebhookUrl, testWebhook, forget as forgetWebhooks } from './integrations.js';
 import { OPT_OUT_TAG, previewAudience, createBroadcast, listBroadcasts, broadcastErrors, cancelBroadcast } from './broadcasts.js';
 import * as wa from './whatsapp.js';
 import {
@@ -172,6 +173,18 @@ r.post(
 );
 
 r.use(requireAuth);
+
+// Requests made with an API key: a fair-use limit, and no access to account-level areas.
+const apiKeyLimited = limiter(120, 60_000);
+const KEY_OFF_LIMITS = /^\/(me|users|billing|api-keys|webhooks|integrations|whatsapp|platform)(\/|$)/;
+r.use((req, res, next) => {
+  if (!req.apiKeyId) return next();
+  if (apiKeyLimited(`key|${req.apiKeyId}`)) return res.status(429).json({ error: 'Too many requests. An API key can make 120 requests a minute.' });
+  if (KEY_OFF_LIMITS.test(req.path) && !(req.method === 'GET' && req.path === '/users')) {
+    return res.status(403).json({ error: 'API keys cannot manage the team, billing, the WhatsApp connection or integrations. Sign in to do that.' });
+  }
+  next();
+});
 
 // ---------- available without an active plan ----------
 
@@ -535,6 +548,87 @@ async function afterAgentSend(ws, contactId, user) {
   await scheduleNoReplyFollowups(ws, contactId);
   await pushContact(ws, contactId);
 }
+
+// ----- integrations: API keys and outgoing webhooks -----
+
+r.get(
+  '/integrations',
+  requirePerm('integrations'),
+  ah(async (req, res) => res.json({ api_keys: await listApiKeys(req.ws), webhooks: await listWebhooks(req.ws), events: WEBHOOK_EVENTS, api_url: `${appUrl(req)}/api` }))
+);
+
+// The key itself is only ever returned here, once.
+r.post(
+  '/api-keys',
+  requirePerm('integrations'),
+  ah(async (req, res) => {
+    const name = str(req.body.name, 'Name', { required: true, max: 60 });
+    if ((await listApiKeys(req.ws)).length >= 20) throw httpError(400, 'A workspace can have up to 20 API keys. Revoke one you no longer use.');
+    res.json(await createApiKey(req.ws, req.user.id, name));
+  })
+);
+
+r.delete(
+  '/api-keys/:id',
+  requirePerm('integrations'),
+  ah(async (req, res) => {
+    await run('DELETE FROM api_keys WHERE workspace_id = ? AND id = ?', req.ws, toId(req.params.id));
+    res.json({ ok: true });
+  })
+);
+
+async function webhookInput(b) {
+  const url = await checkWebhookUrl(str(b.url, 'Address', { required: true, max: 500 }));
+  const events = [...new Set(Array.isArray(b.events) ? b.events : [])].filter((e) => e in WEBHOOK_EVENTS);
+  if (!events.length) throw httpError(400, 'Choose at least one event');
+  return { url, events };
+}
+
+// The signing secret is only ever returned here, once.
+r.post(
+  '/webhooks',
+  requirePerm('integrations'),
+  ah(async (req, res) => {
+    if ((await listWebhooks(req.ws)).length >= 10) throw httpError(400, 'A workspace can have up to 10 webhooks');
+    res.json(await createWebhook(req.ws, await webhookInput(req.body)));
+  })
+);
+
+r.put(
+  '/webhooks/:id',
+  requirePerm('integrations'),
+  ah(async (req, res) => {
+    const v = await webhookInput(req.body);
+    // Saving also switches a webhook back on after it was turned off for failing.
+    const row = await get(
+      'UPDATE webhooks SET url = ?, events = ?::jsonb, active = ?, failures = 0 WHERE workspace_id = ? AND id = ? RETURNING id',
+      v.url,
+      JSON.stringify(v.events),
+      req.body.active !== false,
+      req.ws,
+      toId(req.params.id)
+    );
+    if (!row) throw httpError(404, 'Webhook not found');
+    forgetWebhooks(req.ws);
+    res.json({ ok: true });
+  })
+);
+
+r.delete(
+  '/webhooks/:id',
+  requirePerm('integrations'),
+  ah(async (req, res) => {
+    await run('DELETE FROM webhooks WHERE workspace_id = ? AND id = ?', req.ws, toId(req.params.id));
+    forgetWebhooks(req.ws);
+    res.json({ ok: true });
+  })
+);
+
+r.post(
+  '/webhooks/:id/test',
+  requirePerm('integrations'),
+  ah(async (req, res) => res.json(await testWebhook(req.ws, toId(req.params.id))))
+);
 
 // ----- broadcasts -----
 
