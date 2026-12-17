@@ -22,6 +22,7 @@ import {
 } from './auth.js';
 import { emit, disconnect } from './realtime.js';
 import { mailMode, sendPasswordReset, sendInvite } from './email.js';
+import { parseCsv, toCsv, unguard } from './csv.js';
 import * as wa from './whatsapp.js';
 import {
   requireAccess,
@@ -458,8 +459,9 @@ r.get(
         'c.profile_name ILIKE ?',
         'EXISTS (SELECT 1 FROM messages m WHERE m.contact_id = c.id AND m.body ILIKE ?)',
         'EXISTS (SELECT 1 FROM notes n WHERE n.contact_id = c.id AND n.body ILIKE ?)',
+        'EXISTS (SELECT 1 FROM jsonb_each_text(c.fields) f WHERE f.value ILIKE ?)',
       ];
-      p.push(like, like, like, like);
+      p.push(like, like, like, like, like);
       const digits = normalizePhone(term);
       if (digits.length >= 3) {
         ors.push('c.wa_id LIKE ?');
@@ -525,6 +527,148 @@ async function afterAgentSend(ws, contactId, user) {
   await scheduleNoReplyFollowups(ws, contactId);
   await pushContact(ws, contactId);
 }
+
+// ----- contact fields, import and export -----
+
+const slug = (label) => label.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 30) || 'field';
+
+// Define the workspace's contact fields. A field keeps its key when it is renamed, so values stay attached.
+r.put(
+  '/contact-fields',
+  requirePerm('contacts.manage'),
+  ah(async (req, res) => {
+    if (!Array.isArray(req.body.fields)) throw httpError(400, 'Fields must be a list');
+    if (req.body.fields.length > 20) throw httpError(400, 'A workspace can have up to 20 contact fields');
+    const existing = new Set((await getSetting(req.ws, 'contact_fields')).map((f) => f.key));
+    const out = [];
+    for (const f of req.body.fields) {
+      const label = str(f?.label, 'Field name', { required: true, max: 40 });
+      if (out.some((o) => o.label.toLowerCase() === label.toLowerCase())) throw httpError(400, `Two fields are called "${label}"`);
+      let key = existing.has(f.key) && !out.some((o) => o.key === f.key) ? f.key : slug(label);
+      for (let n = 2; out.some((o) => o.key === key); n++) key = `${slug(label)}_${n}`;
+      out.push({ key, label });
+    }
+    await setSetting(req.ws, 'contact_fields', out);
+    const s = await getPublicSettings(req.ws);
+    emit(req.ws, 'settings:update', s);
+    res.json(s);
+  })
+);
+
+// Download every contact as a spreadsheet.
+r.get(
+  '/contacts.csv',
+  requirePerm('contacts.manage'),
+  ah(async (req, res) => {
+    const defs = await getSetting(req.ws, 'contact_fields');
+    const rows = await all(
+      `SELECT c.*, u.name AS assignee_name FROM contacts c LEFT JOIN users u ON u.id = c.assigned_to
+       WHERE c.workspace_id = ? ORDER BY c.created_at, c.id`,
+      req.ws
+    );
+    const iso = (t) => (t ? new Date(t).toISOString() : '');
+    const csv = toCsv([
+      ['Phone', 'Name', 'WhatsApp name', 'Stage', 'Tags', 'Status', 'Assigned to', 'First contact', 'Last message', ...defs.map((d) => d.label)],
+      ...rows.map((c) => [
+        c.wa_id,
+        c.name,
+        c.profile_name,
+        c.stage,
+        c.tags.join('; '),
+        c.status,
+        c.assignee_name,
+        iso(c.created_at),
+        iso(c.last_message_at),
+        ...defs.map((d) => c.fields?.[d.key]),
+      ]),
+    ]);
+    res.set('Content-Type', 'text/csv; charset=utf-8');
+    res.set('Content-Disposition', 'attachment; filename="contacts.csv"');
+    res.send(csv);
+  })
+);
+
+// Import contacts from CSV text. Rows are matched to existing contacts by phone number.
+// New contacts are added closed (no open conversation) and nothing is sent to them.
+const IMPORT_MAX_ROWS = 5000;
+const HEADER_ALIASES = {
+  phone: ['phone', 'phone number', 'number', 'whatsapp', 'whatsapp number', 'mobile', 'wa_id'],
+  name: ['name', 'full name', 'contact name'],
+  stage: ['stage'],
+  tags: ['tags', 'tag'],
+};
+r.post(
+  '/contacts/import',
+  requirePerm('contacts.manage'),
+  ah(async (req, res) => {
+    const rows = parseCsv(str(req.body.csv, 'CSV file', { required: true, max: 2_000_000 }));
+    if (rows.length < 2) throw httpError(400, 'The file needs a header row and at least one contact');
+    if (rows.length - 1 > IMPORT_MAX_ROWS) throw httpError(400, `A file can hold up to ${IMPORT_MAX_ROWS} contacts. Split it and import the parts one after another.`);
+    const defs = await getSetting(req.ws, 'contact_fields');
+    const stages = await getSetting(req.ws, 'stages');
+
+    // Which column is what: built-in columns by their names, custom fields by label or key.
+    const columns = rows[0].map((raw) => {
+      const hd = raw.trim().toLowerCase();
+      const builtin = Object.keys(HEADER_ALIASES).find((k) => HEADER_ALIASES[k].includes(hd));
+      if (builtin) return { kind: builtin };
+      const def = defs.find((d) => d.label.toLowerCase() === hd || d.key === hd);
+      return def ? { kind: 'field', key: def.key } : { kind: 'ignored', header: raw.trim() };
+    });
+    if (!columns.some((c) => c.kind === 'phone')) throw httpError(400, 'The file needs a "Phone" column with the WhatsApp number including country code');
+
+    const result = { created: 0, updated: 0, skipped: [], skipped_count: 0, unknown_stages: [], ignored_columns: columns.filter((c) => c.kind === 'ignored' && c.header).map((c) => c.header) };
+    const skip = (line, reason) => {
+      result.skipped_count++;
+      if (result.skipped.length < 50) result.skipped.push({ line, reason });
+    };
+    const ts = now();
+    for (let i = 1; i < rows.length; i++) {
+      const rec = { fields: {} };
+      columns.forEach((col, n) => {
+        const v = unguard(rows[i][n]);
+        if (col.kind === 'field') {
+          if (v) rec.fields[col.key] = v.slice(0, 500);
+        } else if (col.kind !== 'ignored') rec[col.kind] = v;
+      });
+      const waId = normalizePhone(rec.phone);
+      if (waId.length < 8 || waId.length > 15) {
+        skip(i + 1, rec.phone ? `"${rec.phone.slice(0, 30)}" is not a full phone number with country code` : 'No phone number');
+        continue;
+      }
+      const name = (rec.name || '').slice(0, 120) || null;
+      const tags = [...new Set((rec.tags || '').split(/[;,|]/).map((t) => t.trim().slice(0, 40)).filter(Boolean))].slice(0, 20);
+      let stage = null;
+      if (rec.stage) {
+        stage = stages.find((s) => s.toLowerCase() === rec.stage.toLowerCase()) || null;
+        if (!stage && !result.unknown_stages.includes(rec.stage) && result.unknown_stages.length < 20) result.unknown_stages.push(rec.stage);
+      }
+      const c = await get(
+        `INSERT INTO contacts (workspace_id, wa_id, name, stage, tags, fields, status, created_at)
+         VALUES (?, ?, ?, ?, ?::jsonb, ?::jsonb, 'closed', ?)
+         ON CONFLICT (workspace_id, wa_id) DO UPDATE SET
+           name = COALESCE(EXCLUDED.name, contacts.name),
+           stage = COALESCE(?, contacts.stage),
+           tags = (SELECT COALESCE(jsonb_agg(DISTINCT t), '[]'::jsonb) FROM jsonb_array_elements_text(contacts.tags || EXCLUDED.tags) t),
+           fields = contacts.fields || EXCLUDED.fields
+         RETURNING id, (xmax = 0) AS inserted`,
+        req.ws,
+        waId,
+        name,
+        stage || stages[0] || 'New',
+        JSON.stringify(tags),
+        JSON.stringify(rec.fields),
+        ts,
+        stage
+      );
+      if (c.inserted) {
+        result.created++;
+        await logEvent(req.ws, c.id, req.user.id, 'created', `Imported from a file by ${req.user.name}`);
+      } else result.updated++;
+    }
+    res.json(result);
+  })
+);
 
 // Start a conversation: business-initiated chats must open with an approved template.
 r.post(
@@ -639,6 +783,19 @@ r.patch(
         await run('UPDATE contacts SET assigned_to = ? WHERE id = ?', to, id);
         await logEvent(ws, id, uid, 'assigned', to ? `Assigned to ${user.name}` : 'Unassigned');
       }
+    }
+    if ('fields' in b) {
+      if (!b.fields || typeof b.fields !== 'object' || Array.isArray(b.fields)) throw httpError(400, 'Fields must be an object');
+      const next = { ...c.fields };
+      for (const def of await getSetting(ws, 'contact_fields')) {
+        if (!(def.key in b.fields)) continue;
+        const v = str(b.fields[def.key], def.label, { max: 500 });
+        if ((next[def.key] || null) === v) continue;
+        if (v) next[def.key] = v;
+        else delete next[def.key];
+        await logEvent(ws, id, uid, 'field', v ? `${def.label}: ${v}` : `${def.label} cleared`);
+      }
+      await run('UPDATE contacts SET fields = ?::jsonb WHERE id = ?', JSON.stringify(next), id);
     }
     if ('tags' in b) {
       if (!Array.isArray(b.tags)) throw httpError(400, 'Tags must be a list');
@@ -923,6 +1080,8 @@ r.put(
         case 'auto_assign':
           if (!['off', 'round_robin', 'least_busy'].includes(v)) throw httpError(400, 'Unknown assignment mode');
           break;
+        case 'contact_fields':
+          continue; // has its own endpoint and permission: PUT /contact-fields
         case 'stages':
           if (!Array.isArray(v)) throw httpError(400, 'Stages must be a list');
           v = [...new Set(v.map((s) => String(s).trim().slice(0, 40)).filter(Boolean))];

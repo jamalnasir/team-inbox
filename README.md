@@ -52,6 +52,8 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
 
 ### Conversation tools
 - **Internal notes** that only the team can see.
+- **Contact fields.** Keep extra details per contact, such as email, company or order number. Each workspace defines its own fields; they show next to the conversation and are searchable.
+- **Import and export contacts** as CSV. Imported contacts are matched by phone number, and nothing is sent to them.
 - **Pipeline stages and tags** per contact, with a full activity log of every change.
 - **Quick replies** with placeholders: `{{first_name}}`, `{{name}}`, `{{company}}` and `{{agent}}`.
 - **WhatsApp templates** for starting conversations and replying after the 24-hour window closes. Templates can be synced from Meta.
@@ -146,7 +148,7 @@ On phones, or whenever the full top bar doesn't fit, it switches to a compact fo
 | --- | --- |
 | **Owner** | Everything, including billing. One per workspace; can't be demoted or deactivated. |
 | **Admin** | Everything: team, settings, WhatsApp connection, billing, automations, templates, dashboard and inbox. |
-| **Manager** | Every chat, assigning to anyone, dashboard, quick replies, automations and templates. No team, settings or billing. |
+| **Manager** | Every chat, assigning to anyone, dashboard, contact fields with import and export, quick replies, automations and templates. No team, settings or billing. |
 | **Agent** | Works every chat (reply, notes, follow-ups, stages, tags, assigning, export) and manages quick replies. |
 | **Limited agent** | Only chats assigned to them plus the unassigned queue. Can take or release a chat, but not hand it to someone else. No export or dashboard. |
 | **Viewer** | Read-only view of every chat and the dashboard. Can't reply or change anything, and doesn't send read receipts. |
@@ -160,6 +162,7 @@ On phones, or whenever the full top bar doesn't fit, it switches to a compact fo
 | Assign chats to anyone | ✓ | ✓ | ✓ | ✓ | self only | |
 | Export a conversation | ✓ | ✓ | ✓ | ✓ | | ✓ |
 | Delete a conversation | ✓ | ✓ | | | | |
+| Contact fields, import and export of contacts | ✓ | ✓ | ✓ | | | |
 | Manage quick replies | ✓ | ✓ | ✓ | ✓ | | |
 | Dashboard | ✓ | ✓ | ✓ | | | ✓ |
 | Automations and rules | ✓ | ✓ | ✓ | | | |
@@ -448,7 +451,7 @@ stripe listen --forward-to localhost:3000/stripe/webhook
 | `users` | Team members: workspace, name, email, password hash, role, active, platform operator flag. |
 | `auth_tokens` | Password reset and invite links: a hash of the token, its kind and expiry. |
 | `wa_accounts` | One connected WhatsApp number per workspace, with the access token and app secret **encrypted**. |
-| `contacts` | Conversations: WhatsApp ID, name, stage, tags, assignee, status, unread count, last message times. |
+| `contacts` | Conversations: WhatsApp ID, name, stage, tags, custom field values, assignee, status, unread count, last message times. |
 | `messages` | Every message in and out: type, body, media, WhatsApp message ID, delivery status, sender (contact, user or automation). |
 | `media_files` | A copy of every file the team sends, so it stays viewable after Meta's 30-day media retention and in demo mode. |
 | `notes` | Internal notes per conversation. |
@@ -499,7 +502,10 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 | POST | `/contacts` | `inbox.reply` | Start a chat with a template |
 | GET | `/contacts/:id` | signed in | The newest 60 messages (`more` says whether older ones exist), notes, events, follow-ups |
 | GET | `/contacts/:id/messages` | signed in | Older messages: `before=<created_at>_<id>` of the oldest loaded message, `limit` (default 60, max 200) |
-| PATCH | `/contacts/:id` | `inbox.reply` | Name, stage, tags, status, assignee |
+| PATCH | `/contacts/:id` | `inbox.reply` | Name, stage, tags, status, assignee, `fields` (values by field key) |
+| PUT | `/contact-fields` | `contacts.manage` | Define the workspace's contact fields: `{ fields: [{ key, label }] }` |
+| GET | `/contacts.csv` | `contacts.manage` | Every contact as a CSV file |
+| POST | `/contacts/import` | `contacts.manage` | Import contacts from `{ csv }` (up to 5,000 rows). Needs a "Phone" column; optional Name, Stage, Tags and one column per contact field |
 | DELETE | `/contacts/:id` | `contacts.delete` | Delete a conversation |
 | POST | `/contacts/:id/read` | `inbox.reply` | Mark as read (also sends a WhatsApp read receipt) |
 | POST | `/contacts/:id/messages` | `inbox.reply` | Send text or a template. `reply_to` (a message id) quotes that message |

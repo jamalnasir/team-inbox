@@ -120,11 +120,12 @@ export async function requireAuth(req, res, next) {
 //   inbox.assign       assign conversations to anyone (otherwise: only take or release your own)
 //   export             download a conversation transcript
 //   contacts.delete    delete a conversation for good
+//   contacts.manage    define contact fields, import and export the contact list
 //   canned             create and edit quick replies (everyone can use them)
 //   reports            dashboard
 //   automations, templates, settings (workspace settings + WhatsApp connection), team, billing
 const ALL_PERMISSIONS = [
-  'inbox.all', 'inbox.reply', 'inbox.assign', 'export', 'contacts.delete', 'canned', 'reports',
+  'inbox.all', 'inbox.reply', 'inbox.assign', 'export', 'contacts.delete', 'contacts.manage', 'canned', 'reports',
   'automations', 'templates', 'settings', 'team', 'billing',
 ];
 
@@ -133,8 +134,8 @@ export const ROLES = {
   admin: { label: 'Admin', description: 'Everything, including team, settings and billing.', permissions: ALL_PERMISSIONS },
   manager: {
     label: 'Manager',
-    description: 'All chats, dashboard, quick replies, automations and templates. No team, settings or billing.',
-    permissions: ['inbox.all', 'inbox.reply', 'inbox.assign', 'export', 'canned', 'reports', 'automations', 'templates'],
+    description: 'All chats, dashboard, contact list, quick replies, automations and templates. No team, settings or billing.',
+    permissions: ['inbox.all', 'inbox.reply', 'inbox.assign', 'export', 'contacts.manage', 'canned', 'reports', 'automations', 'templates'],
   },
   agent: {
     label: 'Agent',

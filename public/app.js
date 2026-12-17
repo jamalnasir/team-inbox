@@ -1167,9 +1167,10 @@ function renderList() {
         )
       );
     }),
-    listCursor
-      ? h('button', { class: 'load-more', disabled: listLoadingMore, onclick: loadMoreContacts }, listLoadingMore ? 'Loading…' : 'Load more conversations')
-      : null
+    // replaceChildren would print a null as text, so only add the button when there is a next page.
+    ...(listCursor
+      ? [h('button', { class: 'load-more', disabled: listLoadingMore, onclick: loadMoreContacts }, listLoadingMore ? 'Loading…' : 'Load more conversations')]
+      : [])
   );
 }
 
@@ -2093,6 +2094,24 @@ function renderSide() {
       ),
       field('Stage', stage),
       h('div', { class: 'field' }, h('span', {}, 'Tags'), tags, reply ? tagInput : null),
+      (state.settings.contact_fields || []).map((f) =>
+        field(
+          f.label,
+          h('input', {
+            class: 'input input-sm',
+            value: c.fields?.[f.key] || '',
+            disabled: !reply,
+            maxlength: '500',
+            placeholder: reply ? 'Add…' : '—',
+            onkeydown: (e) => e.key === 'Enter' && e.target.blur(),
+            onblur: (e) => {
+              const v = e.target.value.trim();
+              if (v !== (c.fields?.[f.key] || '')) patchContact({ fields: { [f.key]: v } });
+              else if (sidePending) setTimeout(renderSide);
+            },
+          })
+        )
+      ),
       h('div', { class: 'info-row' }, h('span', {}, 'Reply window'), windowText),
       h('div', { class: 'info-row' }, h('span', {}, 'Assigned to'), h('span', {}, c.assignee_name || 'Nobody')),
       h('div', { class: 'info-row' }, h('span', {}, 'First contact'), h('span', {}, fmtDateTime(c.created_at))),
@@ -2255,6 +2274,7 @@ function settingsTabs() {
     ['setup', 'WhatsApp connection', 'settings'],
     ['team', 'Team', 'team'],
     ['automation', 'Automation', 'settings'],
+    ['contacts', 'Contacts', 'contacts.manage'],
     ['rules', 'Rules & follow-ups', 'automations'],
     ['templates', 'Templates', null],
     ['canned', 'Quick replies', null],
@@ -2303,6 +2323,7 @@ async function renderSettingsTab() {
     dashboard: tabDashboard,
     team: tabTeam,
     automation: tabAutomation,
+    contacts: tabContacts,
     rules: tabRules,
     templates: tabTemplates,
     canned: tabCanned,
@@ -2532,6 +2553,175 @@ async function tabTeam() {
           },
         },
         'Add member'
+      )
+    ),
+  ];
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = h('a', { href: url, download: filename });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+async function tabContacts() {
+  let defs = structuredClone(state.settings.contact_fields || []);
+  const list = h('div', { class: 'field-defs' });
+  const drawDefs = () =>
+    list.replaceChildren(
+      ...defs.map((f, i) =>
+        h(
+          'div',
+          { class: 'field-def' },
+          h('input', { class: 'input', value: f.label, maxlength: '40', placeholder: 'Field name, e.g. Order number', 'aria-label': 'Field name', oninput: (e) => (f.label = e.target.value) }),
+          h(
+            'button',
+            {
+              class: 'btn btn-ghost btn-sm',
+              onclick: () => {
+                defs.splice(i, 1);
+                drawDefs();
+              },
+            },
+            'Remove'
+          )
+        )
+      ),
+      ...(defs.length ? [] : [h('div', { class: 'muted small' }, 'No extra fields yet.')])
+    );
+  drawDefs();
+
+  const result = h('div', {});
+  const showResult = (r) => {
+    const line = (text) => h('li', {}, text);
+    result.replaceChildren(
+      h(
+        'div',
+        { class: 'callout callout-info', style: 'margin:12px 0 0' },
+        h('strong', {}, `${r.created} added, ${r.updated} updated${r.skipped_count ? `, ${r.skipped_count} skipped` : ''}`),
+        h(
+          'ul',
+          { class: 'import-notes' },
+          r.skipped.map((s) => line(`Line ${s.line}: ${s.reason}`)),
+          r.skipped_count > r.skipped.length ? line(`…and ${r.skipped_count - r.skipped.length} more skipped lines`) : null,
+          r.unknown_stages.length ? line(`Stages not in your pipeline were left out: ${r.unknown_stages.join(', ')}`) : null,
+          r.ignored_columns.length ? line(`Columns that match no field were ignored: ${r.ignored_columns.join(', ')}`) : null
+        )
+      )
+    );
+  };
+  const picker = h('input', {
+    type: 'file',
+    class: 'hidden',
+    accept: '.csv,text/csv',
+    onchange: async (e) => {
+      const file = e.target.files[0];
+      e.target.value = '';
+      if (!file) return;
+      if (file.size > 1_800_000) return toast('This file is too large. Split it into files of up to about 5,000 contacts.', 'error');
+      importBtn.disabled = true;
+      importBtn.textContent = 'Importing…';
+      try {
+        showResult(await api('POST', '/contacts/import', { csv: await file.text() }));
+      } catch (ex) {
+        toast(ex.message, 'error');
+      }
+      importBtn.disabled = false;
+      importBtn.textContent = 'Choose a CSV file';
+    },
+  });
+  const importBtn = h('button', { class: 'btn btn-primary', onclick: () => picker.click() }, 'Choose a CSV file');
+  const sample = () => {
+    const labels = (state.settings.contact_fields || []).map((f) => f.label);
+    const cell = (v) => (/[",]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+    const rows = [
+      ['Phone', 'Name', 'Stage', 'Tags', ...labels],
+      ['447700900123', 'Jane Example', state.settings.stages?.[0] || '', 'vip; newsletter', ...labels.map(() => '')],
+    ];
+    downloadBlob(new Blob([rows.map((r) => r.map(cell).join(',')).join('\r\n') + '\r\n'], { type: 'text/csv' }), 'contacts-sample.csv');
+  };
+
+  return [
+    h('h2', {}, 'Contacts'),
+    h('p', { class: 'muted' }, 'Extra details to keep for each contact, and moving your contact list in and out as a spreadsheet.'),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, 'Contact fields'),
+      h('p', { class: 'muted small' }, 'Shown in the panel next to every conversation and searchable from the inbox. Up to 20. Renaming a field keeps its values; removing one hides them.'),
+      list,
+      h(
+        'div',
+        { class: 'row-actions' },
+        h(
+          'button',
+          {
+            class: 'btn',
+            onclick: () => {
+              if (defs.length >= 20) return toast('A workspace can have up to 20 contact fields.', 'error');
+              defs.push({ label: '' });
+              drawDefs();
+              list.querySelector('.field-def:last-child input')?.focus();
+            },
+          },
+          '+ Add field'
+        ),
+        h(
+          'button',
+          {
+            class: 'btn btn-primary',
+            onclick: async () => {
+              try {
+                state.settings = await api('PUT', '/contact-fields', { fields: defs.filter((f) => f.label.trim()) });
+                defs = structuredClone(state.settings.contact_fields);
+                drawDefs();
+                toast('Saved');
+              } catch (e) {
+                toast(e.message, 'error');
+              }
+            },
+          },
+          'Save fields'
+        )
+      )
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, 'Import contacts'),
+      h(
+        'p',
+        { class: 'muted small' },
+        'Upload a CSV file with a "Phone" column (the WhatsApp number with country code). Optional columns: Name, Stage, Tags, and one per contact field. Numbers you already have are updated, new ones are added without an open conversation. Nothing is sent to anyone.'
+      ),
+      h('div', { class: 'row-actions' }, importBtn, h('button', { class: 'btn btn-ghost', onclick: sample }, 'Download a sample file')),
+      picker,
+      result
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h('h3', {}, 'Export contacts'),
+      h('p', { class: 'muted small' }, 'Every contact with its stage, tags, assignee and fields, as a CSV file for Excel or Google Sheets.'),
+      h(
+        'button',
+        {
+          class: 'btn',
+          onclick: async (e) => {
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            try {
+              downloadBlob(await api('GET', '/contacts.csv'), `contacts-${new Date().toISOString().slice(0, 10)}.csv`);
+            } catch (ex) {
+              toast(ex.message, 'error');
+            }
+            btn.disabled = false;
+          },
+        },
+        'Download contacts.csv'
       )
     ),
   ];

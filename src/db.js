@@ -319,6 +319,11 @@ const MIGRATIONS = [
   ALTER TABLE users ADD COLUMN invited_at BIGINT;
   ALTER TABLE users ADD COLUMN sessions_valid_from BIGINT NOT NULL DEFAULT 0;
   `,
+
+  // 7: custom contact fields. Values per contact, keyed by the field keys in the "contact_fields" setting.
+  `
+  ALTER TABLE contacts ADD COLUMN fields JSONB NOT NULL DEFAULT '{}';
+  `,
 ];
 
 export async function migrate() {
@@ -356,6 +361,11 @@ export const DEFAULT_SETTINGS = {
   company_name: 'Our Company',
   industry: 'general',
   stages: ['New', 'In progress', 'Waiting on customer', 'Won', 'Lost'],
+  // Extra details kept per contact, shown in the side panel and used as CSV columns.
+  contact_fields: [
+    { key: 'email', label: 'Email' },
+    { key: 'company', label: 'Company' },
+  ],
   auto_assign: 'round_robin', // off | round_robin | least_busy
   welcome_enabled: true,
   welcome_text: 'Hi {{first_name}}, thanks for contacting {{company}}! Someone from our team will reply shortly. How can we help?',
