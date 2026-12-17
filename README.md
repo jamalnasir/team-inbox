@@ -67,6 +67,13 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
 - **Keyword rules:** when a message contains certain words, send a reply, move the contact to a stage and add a tag.
 - **"No reply" follow-ups:** automatic nudges after N hours of silence, cancelled as soon as the contact answers.
 
+### Broadcasts
+- **One template to many contacts.** Pick an approved template and an audience (everyone, a pipeline stage, a tag, or both) and see how many contacts it reaches before sending.
+- **Personalised.** Template variables can use `{{first_name}}`, `{{name}}`, `{{agent}}` and `{{company}}`.
+- **Results per broadcast:** sent, delivered, read, replied and failed, with the reasons for failures.
+- **Opt-out.** Contacts tagged `opt-out` never receive a broadcast. A keyword rule can add that tag when someone writes STOP.
+- **Safe to run.** Messages go out in the background at about 10 a second, a running broadcast can be stopped, and nobody is sent the same broadcast twice.
+
 ### Team and SaaS
 - **Email invites and password reset.** New team members get a link to choose their own password, and anyone can reset a forgotten password from the sign-in page. Without a mail server, admins get the invite link to pass on themselves.
 - **Six roles** with fine-grained permissions (see [Roles and permissions](#roles-and-permissions)).
@@ -148,7 +155,7 @@ On phones, or whenever the full top bar doesn't fit, it switches to a compact fo
 | --- | --- |
 | **Owner** | Everything, including billing. One per workspace; can't be demoted or deactivated. |
 | **Admin** | Everything: team, settings, WhatsApp connection, billing, automations, templates, dashboard and inbox. |
-| **Manager** | Every chat, assigning to anyone, dashboard, contact fields with import and export, quick replies, automations and templates. No team, settings or billing. |
+| **Manager** | Every chat, assigning to anyone, dashboard, broadcasts, contact fields with import and export, quick replies, automations and templates. No team, settings or billing. |
 | **Agent** | Works every chat (reply, notes, follow-ups, stages, tags, assigning, export) and manages quick replies. |
 | **Limited agent** | Only chats assigned to them plus the unassigned queue. Can take or release a chat, but not hand it to someone else. No export or dashboard. |
 | **Viewer** | Read-only view of every chat and the dashboard. Can't reply or change anything, and doesn't send read receipts. |
@@ -163,6 +170,7 @@ On phones, or whenever the full top bar doesn't fit, it switches to a compact fo
 | Export a conversation | ✓ | ✓ | ✓ | ✓ | | ✓ |
 | Delete a conversation | ✓ | ✓ | | | | |
 | Contact fields, import and export of contacts | ✓ | ✓ | ✓ | | | |
+| Broadcasts | ✓ | ✓ | ✓ | | | |
 | Manage quick replies | ✓ | ✓ | ✓ | ✓ | | |
 | Dashboard | ✓ | ✓ | ✓ | | | ✓ |
 | Automations and rules | ✓ | ✓ | ✓ | | | |
@@ -439,6 +447,7 @@ stripe listen --forward-to localhost:3000/stripe/webhook
   2. The role and the 24-hour window are checked.
   3. The message is sent through the Cloud API with the workspace's decrypted token, then stored.
   4. Delivery and read receipts update it later through the webhook.
+- **Broadcasts:** a second background loop sends queued broadcast messages in batches of 20, with the same locking.
 - **Scheduler:** a background loop sends due follow-ups. It uses `FOR UPDATE SKIP LOCKED`, so several app instances can run safely.
 
 ---
@@ -458,6 +467,8 @@ stripe listen --forward-to localhost:3000/stripe/webhook
 | `events` | Activity log: assignments, stage and tag changes, automations, follow-ups. |
 | `templates` | WhatsApp message templates (synced from Meta or added by hand). |
 | `rules` | Keyword rules and "no reply" follow-up rules. |
+| `broadcasts` | Broadcasts: name, template, variables, audience filter, status. |
+| `broadcast_recipients` | One row per contact in a broadcast: status, the message sent, error. |
 | `followups` | Scheduled messages: send time, text or template, status, cancel-on-reply. |
 | `canned` | Quick replies. |
 | `settings` | Per-workspace settings as JSON: stages, automation texts, business hours, industry and so on. |
@@ -517,6 +528,16 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 | POST | `/messages/:id/reaction` | `inbox.reply` | React with `emoji`; an empty value removes the team's reaction |
 | GET | `/media/:mediaId` | signed in | Media proxy (received files are fetched from Meta with the workspace token; sent files come from `media_files`) |
 | POST | `/dev/simulate` | `inbox.reply` | Demo mode: simulate an incoming message. With `reply_to` it quotes a message; with `react_to` and `emoji` it is a reaction |
+
+**Broadcasts**
+
+| Method | Path | Permission | Description |
+| --- | --- | --- | --- |
+| GET | `/broadcasts` | `broadcasts` | The latest 50 broadcasts with their results |
+| POST | `/broadcasts/preview` | `broadcasts` | How many contacts an audience (`stage`, `tag`) reaches |
+| POST | `/broadcasts` | `broadcasts` | Start one: `name`, `template_id`, `params`, optional `stage` and `tag`. Up to 10,000 contacts |
+| GET | `/broadcasts/:id/errors` | `broadcasts` | The most common failure reasons |
+| POST | `/broadcasts/:id/cancel` | `broadcasts` | Stop a running broadcast |
 
 **Settings and automation**
 
@@ -594,6 +615,7 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 ## Before selling it
 
 - **Meta:** to onboard customers without them creating their own Meta app, apply to become a **Tech Provider** (business verification and app review). Then build Embedded Signup.
+- **Broadcast rules:** WhatsApp requires opt-in for marketing messages and lowers a number's quality rating, and its daily sending limit, when recipients block or report it. The app enforces the `opt-out` tag but cannot check consent for you.
 - **Legal:** you process your customers' contacts' personal data on their behalf. You need terms of service, a privacy policy and a data processing agreement (DPA), and you should decide how long data is kept.
 - **Email:** set `SMTP_URL` and `MAIL_FROM` so invites and password resets are sent. Sign-up does not confirm the email address yet.
 

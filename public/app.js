@@ -2274,6 +2274,7 @@ function settingsTabs() {
     ['setup', 'WhatsApp connection', 'settings'],
     ['team', 'Team', 'team'],
     ['automation', 'Automation', 'settings'],
+    ['broadcasts', 'Broadcasts', 'broadcasts'],
     ['contacts', 'Contacts', 'contacts.manage'],
     ['rules', 'Rules & follow-ups', 'automations'],
     ['templates', 'Templates', null],
@@ -2324,6 +2325,7 @@ async function renderSettingsTab() {
     team: tabTeam,
     automation: tabAutomation,
     contacts: tabContacts,
+    broadcasts: tabBroadcasts,
     rules: tabRules,
     templates: tabTemplates,
     canned: tabCanned,
@@ -2556,6 +2558,159 @@ async function tabTeam() {
       )
     ),
   ];
+}
+
+let broadcastPoll = null;
+async function tabBroadcasts() {
+  clearTimeout(broadcastPoll);
+  const { broadcasts, opt_out_tag: optOut } = await api('GET', '/broadcasts');
+  // While something is still going out, refresh the numbers every few seconds.
+  // Delivery and read receipts keep arriving for a little while after the last message went out.
+  if (broadcasts.some((b) => b.status === 'sending' || Date.now() - b.finished_at < 30_000)) {
+    broadcastPoll = setTimeout(() => {
+      if (state.view === 'settings' && state.settingsTab === 'broadcasts' && !$('#modal-root')?.firstChild) refreshBroadcasts();
+    }, 3000);
+  }
+  const pct = (n, of) => (of ? `${Math.round((n / of) * 100)}%` : '–');
+  const audienceText = (f) => [f.stage && `stage "${f.stage}"`, f.tag && `tag "${f.tag}"`].filter(Boolean).join(' and ') || 'all contacts';
+  const stat = (label, n, of) => h('div', { class: 'bc-stat' }, h('strong', {}, String(n)), h('span', {}, label), of != null ? h('span', { class: 'muted' }, pct(n, of)) : null);
+  const card = (b) => {
+    const done = b.total - b.queued;
+    const errors = h('div', {});
+    return h(
+      'div',
+      { class: 'card bc-card' },
+      h(
+        'div',
+        { class: 'bc-head' },
+        h('div', {}, h('h3', {}, b.name), h('div', { class: 'muted small' }, `Template ${b.template_name} · to ${audienceText(b.filter)} · ${fmtDateTime(b.created_at)}${b.created_by_name ? ` · ${b.created_by_name}` : ''}`)),
+        h('span', { class: `pill pill-${b.status === 'sending' ? 'pending' : b.status === 'done' ? 'sent' : 'cancelled'}` }, b.status === 'sending' ? `Sending ${done} of ${b.total}` : b.status === 'done' ? 'Finished' : 'Stopped'),
+        b.status === 'sending'
+          ? h(
+              'button',
+              {
+                class: 'btn btn-sm',
+                onclick: async () => {
+                  if (!(await confirmModal('Stop this broadcast?', `${b.queued} contact${b.queued === 1 ? '' : 's'} have not been sent to yet and will be left out. Messages already sent stay sent.`, 'Stop sending'))) return;
+                  try {
+                    await api('POST', `/broadcasts/${b.id}/cancel`);
+                  } catch (e) {
+                    toast(e.message, 'error');
+                  }
+                  refreshBroadcasts();
+                },
+              },
+              'Stop'
+            )
+          : null
+      ),
+      b.status === 'sending' ? h('div', { class: 'bc-bar' }, h('div', { style: `width:${pct(done, b.total)}` })) : null,
+      h(
+        'div',
+        { class: 'bc-stats' },
+        stat('Recipients', b.total),
+        stat('Sent', b.sent, b.total),
+        stat('Delivered', b.delivered, b.sent),
+        stat('Read', b.read, b.sent),
+        stat('Replied', b.replied, b.sent),
+        stat('Failed', b.failed, b.total),
+        b.cancelled ? stat('Left out', b.cancelled) : null
+      ),
+      b.failed
+        ? h(
+            'button',
+            {
+              class: 'btn btn-ghost btn-sm',
+              onclick: async (e) => {
+                e.currentTarget.remove();
+                const list = await api('GET', `/broadcasts/${b.id}/errors`).catch(() => []);
+                errors.replaceChildren(h('ul', { class: 'import-notes' }, list.map((x) => h('li', {}, `${x.n} × ${x.reason}`))));
+              },
+            },
+            'Why did some fail?'
+          )
+        : null,
+      errors
+    );
+  };
+  return [
+    h('div', { class: 'bc-title' }, h('h2', {}, 'Broadcasts'), h('button', { class: 'btn btn-primary', onclick: () => openBroadcastModal(optOut) }, '+ New broadcast')),
+    h('p', { class: 'muted' }, 'Send one approved template to many contacts at once, for example an announcement to everyone in a stage or with a tag.'),
+    broadcasts.length ? broadcasts.map(card) : h('div', { class: 'card muted' }, 'No broadcasts yet.'),
+  ];
+}
+const refreshBroadcasts = () => state.view === 'settings' && state.settingsTab === 'broadcasts' && renderSettingsTab();
+
+function openBroadcastModal(optOut) {
+  const name = h('input', { class: 'input', maxlength: '80', placeholder: 'e.g. March price update' });
+  const stage = h('select', { class: 'input' }, h('option', { value: '' }, 'Any stage'), (state.settings.stages || []).map((s) => h('option', { value: s }, s)));
+  const tag = h('input', { class: 'input', maxlength: '40', placeholder: 'Any tag' });
+  const form = templateForm(null, { placeholders: true });
+  const reach = h('div', { class: 'callout callout-info' }, 'Counting contacts…');
+  let count = null;
+  let seq = 0;
+  let armed = null;
+  const confirmNote = h('p', { class: 'warn-text small', style: 'margin:0' });
+  const recount = debounce(async () => {
+    const mine = ++seq;
+    // A changed audience needs confirming again.
+    armed = null;
+    confirmNote.textContent = '';
+    const btn = $('#modal-root .modal-foot .btn-primary');
+    if (btn) btn.textContent = 'Send broadcast';
+    try {
+      const r = await api('POST', '/broadcasts/preview', { stage: stage.value, tag: tag.value.trim() });
+      if (mine !== seq) return;
+      count = r.count;
+      reach.textContent = `This will go to ${r.count} contact${r.count === 1 ? '' : 's'}.${r.opted_out ? ` ${r.opted_out} more ${r.opted_out === 1 ? 'is' : 'are'} tagged "${optOut}" and will be left out.` : ''}`;
+    } catch (e) {
+      reach.textContent = e.message;
+    }
+  }, 250);
+  stage.onchange = recount;
+  tag.oninput = recount;
+  recount();
+  modal({
+    title: 'New broadcast',
+    wide: true,
+    body: h(
+      'div',
+      {},
+      field('Name', name, 'Only your team sees this.'),
+      form.el,
+      h('div', { class: 'row' }, field('Stage', stage), field('Tag', tag)),
+      reach,
+      h(
+        'p',
+        { class: 'muted small' },
+        `Only message people who agreed to hear from you: WhatsApp can restrict numbers that get blocked or reported. Contacts tagged "${optOut}" are always left out. Meta may charge per template message.`
+      ),
+      confirmNote
+    ),
+    actions: [
+      { label: 'Cancel' },
+      {
+        label: 'Send broadcast',
+        primary: true,
+        onClick: async () => {
+          if (!name.value.trim()) throw new Error('Give the broadcast a name');
+          if (!form.valid()) throw new Error('Fill in all template variables');
+          if (!count) throw new Error('No contacts match this audience');
+          // Two clicks: the first one arms the button and names the number being sent.
+          if (armed !== count) {
+            armed = count;
+            const btn = $('#modal-root .modal-foot .btn-primary');
+            if (btn) btn.textContent = `Yes, send to ${count} contact${count === 1 ? '' : 's'}`;
+            confirmNote.textContent = 'Sending starts right away. You can stop it while it is running, but messages already sent cannot be taken back.';
+            return false;
+          }
+          await api('POST', '/broadcasts', { name: name.value, ...form.value(), stage: stage.value, tag: tag.value.trim() });
+          toast('Broadcast started');
+          refreshBroadcasts();
+        },
+      },
+    ],
+  });
 }
 
 function downloadBlob(blob, filename) {

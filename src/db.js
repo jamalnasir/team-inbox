@@ -324,6 +324,37 @@ const MIGRATIONS = [
   `
   ALTER TABLE contacts ADD COLUMN fields JSONB NOT NULL DEFAULT '{}';
   `,
+
+  // 8: broadcasts. The recipient list is fixed when a broadcast is created; a worker sends it.
+  `
+  CREATE TABLE broadcasts (
+    id BIGSERIAL PRIMARY KEY,
+    workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    template_id BIGINT REFERENCES templates(id) ON DELETE SET NULL,
+    template_name TEXT NOT NULL,
+    params JSONB NOT NULL DEFAULT '[]',
+    filter JSONB NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL CHECK (status IN ('sending', 'done', 'cancelled')),
+    created_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+    created_at BIGINT NOT NULL,
+    finished_at BIGINT
+  );
+  CREATE INDEX broadcasts_ws ON broadcasts (workspace_id, created_at DESC);
+  CREATE TABLE broadcast_recipients (
+    id BIGSERIAL PRIMARY KEY,
+    broadcast_id BIGINT NOT NULL REFERENCES broadcasts(id) ON DELETE CASCADE,
+    workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    contact_id BIGINT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sending', 'sent', 'failed', 'cancelled')),
+    message_id BIGINT REFERENCES messages(id) ON DELETE SET NULL,
+    error TEXT,
+    claimed_at BIGINT,
+    sent_at BIGINT
+  );
+  CREATE INDEX broadcast_recipients_b ON broadcast_recipients (broadcast_id, status);
+  CREATE INDEX broadcast_recipients_pending ON broadcast_recipients (id) WHERE status = 'pending';
+  `,
 ];
 
 export async function migrate() {

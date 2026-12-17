@@ -9,6 +9,7 @@ import { initRealtime } from './realtime.js';
 import webhook from './webhook.js';
 import api from './api.js';
 import { startScheduler } from './automation.js';
+import { startBroadcasts } from './broadcasts.js';
 import { seedWorkspace } from './seed.js';
 import { billingEnabled, handleStripeWebhook } from './billing.js';
 
@@ -68,6 +69,7 @@ app.use((err, req, res, next) => {
 const server = http.createServer(app);
 initRealtime(server, userFromToken);
 await startScheduler();
+await startBroadcasts();
 
 const port = Number(process.env.PORT || 3000);
 server.listen(port, () => {

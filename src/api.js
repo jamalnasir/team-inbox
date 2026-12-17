@@ -23,6 +23,7 @@ import {
 import { emit, disconnect } from './realtime.js';
 import { mailMode, sendPasswordReset, sendInvite } from './email.js';
 import { parseCsv, toCsv, unguard } from './csv.js';
+import { OPT_OUT_TAG, previewAudience, createBroadcast, listBroadcasts, broadcastErrors, cancelBroadcast } from './broadcasts.js';
 import * as wa from './whatsapp.js';
 import {
   requireAccess,
@@ -527,6 +528,38 @@ async function afterAgentSend(ws, contactId, user) {
   await scheduleNoReplyFollowups(ws, contactId);
   await pushContact(ws, contactId);
 }
+
+// ----- broadcasts -----
+
+const audienceFilter = (b) => ({ stage: str(b?.stage, 'Stage', { max: 40 }) || null, tag: str(b?.tag, 'Tag', { max: 40 }) || null });
+
+r.get('/broadcasts', requirePerm('broadcasts'), ah(async (req, res) => res.json({ broadcasts: await listBroadcasts(req.ws), opt_out_tag: OPT_OUT_TAG })));
+
+// How many contacts an audience reaches, before sending.
+r.post('/broadcasts/preview', requirePerm('broadcasts'), ah(async (req, res) => res.json(await previewAudience(req.ws, audienceFilter(req.body)))));
+
+r.post(
+  '/broadcasts',
+  requirePerm('broadcasts'),
+  ah(async (req, res) => {
+    const name = str(req.body.name, 'Name', { required: true, max: 80 });
+    const template = await findTemplate(req.ws, req.body.template_id);
+    const params = templateParams(template, req.body.params);
+    res.json(await createBroadcast(req.ws, { name, template, params, filter: audienceFilter(req.body), userId: req.user.id }));
+  })
+);
+
+r.get(
+  '/broadcasts/:id/errors',
+  requirePerm('broadcasts'),
+  ah(async (req, res) => res.json(await broadcastErrors(req.ws, toId(req.params.id))))
+);
+
+r.post(
+  '/broadcasts/:id/cancel',
+  requirePerm('broadcasts'),
+  ah(async (req, res) => res.json(await cancelBroadcast(req.ws, toId(req.params.id))))
+);
 
 // ----- contact fields, import and export -----
 

@@ -170,6 +170,14 @@ textarea.input { resize: vertical; min-height: 70px; }
 .filter-tabs button.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
 .filter-tabs .count { font-size: 11px; opacity: 0.8; }
 .contact-list { overflow-y: auto; flex: 1; }
+.bc-title { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.bc-head { display: flex; gap: 12px; align-items: flex-start; }
+.bc-head > div:first-child { flex: 1; min-width: 0; }
+.bc-bar { height: 6px; background: var(--line); border-radius: 999px; overflow: hidden; margin-top: 12px; }
+.bc-bar div { height: 100%; background: var(--primary); transition: width 0.4s; }
+.bc-stats { display: flex; flex-wrap: wrap; gap: 8px 26px; margin-top: 14px; }
+.bc-stat { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); }
+.bc-stat strong { font-size: 20px; color: var(--text); }
 .field-defs { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; max-width: 460px; }
 .field-def { display: flex; gap: 8px; align-items: center; }
 .row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
