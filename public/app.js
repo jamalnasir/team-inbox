@@ -17,7 +17,20 @@ function h(tag, attrs, ...children) {
     else if (['value', 'checked', 'disabled', 'selected', 'textContent'].includes(k)) el[k] = v;
     else el.setAttribute(k, v === true ? '' : v);
   }
+  // A control whose only label is a tooltip (icon buttons, bare selects and inputs) gets it as its
+  // accessible name too. Buttons with real text keep that text as their name.
+  if (attrs?.title && !attrs['aria-label'] && (['SELECT', 'INPUT', 'TEXTAREA'].includes(el.tagName) || (el.tagName === 'BUTTON' && !/[\p{L}\p{N}]/u.test(el.textContent)))) {
+    el.setAttribute('aria-label', attrs.title);
+  }
   return el;
+}
+
+/** Say something to screen-reader users without showing it. */
+function announce(text) {
+  const live = $('#sr-live');
+  if (!live) return;
+  live.textContent = '';
+  setTimeout(() => (live.textContent = text), 50);
 }
 
 const debounce = (fn, ms) => {
@@ -163,7 +176,7 @@ function colorFor(seed) {
   for (const ch of String(seed)) hsh = (hsh * 31 + ch.charCodeAt(0)) >>> 0;
   return `hsl(${hsh % 360} 45% 45%)`;
 }
-const avatar = (c, size = '') => h('div', { class: `avatar ${size}`, style: `background:${colorFor(c.wa_id)}` }, initials(displayName(c)));
+const avatar = (c, size = '') => h('div', { class: `avatar ${size}`, 'aria-hidden': 'true', style: `background:${colorFor(c.wa_id)}` }, initials(displayName(c)));
 const userAvatar = (u) => h('div', { class: 'avatar', style: `background:${colorFor('u' + u.id)}`, title: u.name }, initials(u.name));
 const isSnoozed = (c) => c.status === 'open' && !!c.snoozed_until && c.snoozed_until > Date.now();
 const fmtUntil = (t) => new Date(t).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -187,7 +200,7 @@ function snoozeOptions() {
 }
 
 function openSnooze(anchor) {
-  const custom = h('input', { class: 'input input-sm', type: 'datetime-local', min: toLocalInput(Date.now()) });
+  const custom = h('input', { class: 'input input-sm', type: 'datetime-local', 'aria-label': 'Snooze until a date and time', min: toLocalInput(Date.now()) });
   const snooze = (until) => {
     closePopover();
     patchContact({ snoozed_until: until });
@@ -355,13 +368,23 @@ function fillLocal(text, c = state.detail?.contact, agent = state.user?.name || 
 
 // ---------- toasts, modal, popover ----------
 function toast(msg, type = '') {
-  const el = h('div', { class: `toast ${type ? 'toast-' + type : ''}` }, msg);
+  const el = h('div', { class: `toast ${type ? 'toast-' + type : ''}`, role: type === 'error' ? 'alert' : null }, msg);
   $('#toasts').append(el);
   setTimeout(() => el.remove(), type === 'error' ? 6000 : 3500);
 }
 
+// Focus goes back to where it was when a dialog closes, however it was closed.
+let modalReturn = null;
+new MutationObserver(() => {
+  if ($('#modal-root').children.length || !modalReturn) return;
+  const el = modalReturn;
+  modalReturn = null;
+  if (el.isConnected) el.focus();
+}).observe($('#modal-root'), { childList: true });
+
 function modal({ title, body, actions = [], wide = false }) {
   const root = $('#modal-root');
+  if (!root.children.length) modalReturn = document.activeElement;
   const close = () => root.replaceChildren();
   const foot = actions.length
     ? h(
@@ -392,13 +415,33 @@ function modal({ title, body, actions = [], wide = false }) {
     : null;
   const box = h(
     'div',
-    { class: `modal ${wide ? 'modal-wide' : ''}`, role: 'dialog', 'aria-modal': 'true' },
-    h('div', { class: 'modal-head' }, h('h3', {}, title), h('button', { class: 'icon-btn', onclick: close, 'aria-label': 'Close' }, '✕')),
+    {
+      class: `modal ${wide ? 'modal-wide' : ''}`,
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-labelledby': 'modal-title',
+      // Tab stays inside the dialog.
+      onkeydown: (e) => {
+        if (e.key !== 'Tab') return;
+        const items = [...box.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')].filter((el) => !el.disabled && el.offsetParent !== null);
+        if (!items.length) return;
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      },
+    },
+    h('div', { class: 'modal-head' }, h('h3', { id: 'modal-title' }, title), h('button', { class: 'icon-btn', onclick: close, 'aria-label': 'Close' }, '✕')),
     h('div', { class: 'modal-body' }, body),
     foot
   );
   root.replaceChildren(h('div', { class: 'modal-backdrop', onmousedown: (e) => e.target === e.currentTarget && close() }, box));
-  setTimeout(() => box.querySelector('.modal-body input:not([type=checkbox]):not([type=radio]), .modal-body textarea, .modal-body select')?.focus());
+  setTimeout(() => (box.querySelector('.modal-body input:not([type=checkbox]):not([type=radio]):not([type=file]), .modal-body textarea, .modal-body select') || box.querySelector('.modal-foot .btn-primary, .modal-foot button, .modal-head button'))?.focus());
   return close;
 }
 
@@ -428,6 +471,7 @@ function confirmModal(title, text, label = 'Confirm', danger = true) {
 let popoverEl = null;
 let popoverAnchor = null;
 function closePopover() {
+  if (popoverEl?.contains(document.activeElement) && popoverAnchor?.isConnected) popoverAnchor.focus();
   popoverEl?.remove();
   popoverEl = null;
   popoverAnchor = null;
@@ -637,7 +681,7 @@ function renderForgot() {
 function renderLogin(message = '') {
   if (authMode === 'forgot') return renderForgot();
   const signup = authMode === 'signup' && state.config.signupEnabled;
-  const err = h('div', { class: 'form-error' }, message);
+  const err = h('div', { class: 'form-error', role: 'alert' }, message);
   const company = h('input', { class: 'input', autocomplete: 'organization', required: true, placeholder: 'Acme Ltd' });
   const name = h('input', { class: 'input', autocomplete: 'name', required: true });
   const industry = h(
@@ -879,6 +923,8 @@ function connectSocket() {
   socket.on('message:new', (m) => {
     upsertDetail('messages', m);
     if (m.direction === 'in') {
+      const from = state.contacts.find((x) => x.id === m.contact_id);
+      announce(`New message${from ? ` from ${displayName(from)}` : ''}: ${m.body || m.type}`);
       notify(m);
       if (state.current === m.contact_id && !document.hidden) markReadSoon(m.contact_id);
     }
@@ -1005,7 +1051,20 @@ function renderShell() {
   let main;
   if (!hasAccess() && !can('billing') && !state.user.is_superadmin) main = renderLocked();
   else main = state.view === 'inbox' && hasAccess() ? renderInbox() : renderSettings();
-  $('#app').replaceChildren(top, main);
+  main.setAttribute('role', 'main');
+  const skip = h(
+    'a',
+    {
+      class: 'skip-link',
+      href: '#',
+      onclick: (e) => {
+        e.preventDefault();
+        ($('#composer-input:not(:disabled)') || $('#contact-list button') || $('#settings-body button, #settings-body input') || main).focus();
+      },
+    },
+    'Skip to content'
+  );
+  $('#app').replaceChildren(skip, top, main);
   renderTopbar();
 }
 
@@ -1034,7 +1093,7 @@ function renderTopbar() {
   const top = $('#topbar');
   if (!top) return;
   const nav = (view, label) =>
-    h('button', { class: state.view === view ? 'active' : '', onclick: () => (view === 'inbox' ? showInbox() : showSettings()) }, label);
+    h('button', { class: state.view === view ? 'active' : '', 'aria-current': state.view === view ? 'page' : null, onclick: () => (view === 'inbox' ? showInbox() : showSettings()) }, label);
   const demo = hasAccess() && state.whatsapp.mock;
   const simulate = () => (closePopover(), openSimulator());
   const connect = () => (closePopover(), (state.settingsTab = 'setup'), showSettings(true));
@@ -1163,6 +1222,7 @@ function renderInbox() {
     'select',
     {
       class: 'input input-sm',
+      'aria-label': 'Filter by stage',
       value: state.stage,
       onchange: (e) => {
         state.stage = e.target.value;
@@ -1174,7 +1234,7 @@ function renderInbox() {
   );
   const listPane = h(
     'aside',
-    { class: 'list-pane' },
+    { class: 'list-pane', 'aria-label': 'Conversations' },
     h(
       'div',
       { class: 'list-head' },
@@ -1195,6 +1255,7 @@ function renderInbox() {
         class: 'input',
         type: 'search',
         id: 'list-search',
+        'aria-label': 'Search conversations',
         placeholder: 'Search name, number, message or note…',
         title: 'Search conversations (Ctrl+K)',
         value: state.q,
@@ -1221,8 +1282,8 @@ function renderInbox() {
       h('div', { class: 'loading' }, 'Loading…')
     )
   );
-  const chat = h('section', { class: 'chat-pane', id: 'chat-pane' }, chatEmpty());
-  const side = h('aside', { class: 'side-pane', id: 'side-pane' });
+  const chat = h('section', { class: 'chat-pane', id: 'chat-pane', 'aria-label': 'Conversation' }, chatEmpty());
+  const side = h('aside', { class: 'side-pane', id: 'side-pane', 'aria-label': 'Contact details' });
   return h('div', { class: `inbox ${state.current ? 'show-chat' : ''}`, id: 'inbox' }, listPane, chat, side);
 }
 
@@ -1386,6 +1447,7 @@ function renderList() {
           'button',
           {
             class: state.filter === key ? 'active' : '',
+            'aria-pressed': String(state.filter === key),
             onclick: () => {
               state.filter = key;
               loadContacts();
@@ -1405,6 +1467,7 @@ function renderList() {
   for (const id of selected) if (!state.contacts.some((c) => c.id === id)) selected.delete(id);
   renderBulkBar();
   $('#btn-select')?.classList.toggle('active', selecting);
+  $('#btn-select')?.setAttribute('aria-pressed', String(selecting));
   if (!state.contacts.length) {
     list.replaceChildren(h('div', { class: 'empty' }, state.q ? 'No conversations match your search.' : 'No conversations here yet.'));
     return;
@@ -1417,6 +1480,7 @@ function renderList() {
         'button',
         {
           class: `contact-item ${c.id === state.current ? 'active' : ''} ${c.unread ? 'unread' : ''} ${selecting && selected.has(c.id) ? 'picked' : ''}`,
+          'aria-current': !selecting && c.id === state.current ? 'true' : null,
           'aria-pressed': selecting ? String(selected.has(c.id)) : null,
           onclick: () => {
             if (!selecting) return openContact(c.id);
@@ -1436,7 +1500,7 @@ function renderList() {
             draft
               ? h('span', { class: 'ci-preview' }, h('span', { class: 'ci-draft' }, draft.mode === 'note' ? 'Draft note: ' : 'Draft: '), draft.text)
               : h('span', { class: 'ci-preview' }, c.last_message_preview || 'No messages yet'),
-            c.unread ? h('span', { class: 'badge' }, c.unread) : null
+            c.unread ? h('span', { class: 'badge', 'aria-label': `${c.unread} unread` }, c.unread) : null
           ),
           h(
             'div',
@@ -1446,7 +1510,7 @@ function renderList() {
             c.status === 'closed' ? h('span', { class: 'pill' }, 'Closed') : null,
             overduePill(c),
             snoozePill(c),
-            viewers.length ? h('span', { title: `${viewers.map((v) => v.name).join(', ')} viewing` }, '👀') : null
+            viewers.length ? h('span', { role: 'img', 'aria-label': `${viewers.map((v) => v.name).join(', ')} viewing`, title: `${viewers.map((v) => v.name).join(', ')} viewing` }, '👀') : null
           )
         )
       );
@@ -1499,6 +1563,11 @@ function renderChat() {
     h('div', {
       class: 'timeline',
       id: 'timeline',
+      // A scrolling region has to be reachable by keyboard to be scrolled.
+      role: 'log',
+      'aria-live': 'off',
+      'aria-label': `Messages with ${displayName(state.detail.contact)}`,
+      tabindex: '0',
       onscroll: (e) => {
         if (e.currentTarget.scrollTop < 200) loadOlderMessages();
       },
@@ -1653,7 +1722,7 @@ function mediaEl(m) {
 function statusIcon(status) {
   const map = { queued: ['🕓', 'Sending'], sent: ['✓', 'Sent'], delivered: ['✓✓', 'Delivered'], read: ['✓✓', 'Read'], failed: ['⚠', 'Failed'] };
   const [icon, title] = map[status] || ['', status];
-  return h('span', { class: status === 'read' ? 'tick-read' : '', title }, icon);
+  return h('span', { class: status === 'read' ? 'tick-read' : '', title, role: 'img', 'aria-label': title }, icon);
 }
 
 /** Who wrote a message and a one-line summary of it, for quotes. */
@@ -2009,7 +2078,11 @@ function updateComposerState() {
   if (!comp || !c || !$('#composer-input')) return;
   const closed = composerMode === 'reply' && !c.window_open;
   comp.classList.toggle('note-mode', composerMode === 'note');
-  comp.querySelectorAll('.composer-tabs button').forEach((b) => b.classList.toggle('active', b.dataset.mode === composerMode));
+  comp.querySelectorAll('.composer-tabs button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.mode === composerMode);
+    b.setAttribute('aria-pressed', String(b.dataset.mode === composerMode));
+  });
+  $('#composer-input').setAttribute('aria-label', composerMode === 'note' ? 'Internal note' : `Reply to ${displayName(c)} on WhatsApp`);
   const banner = $('#window-banner');
   banner.classList.toggle('hidden', !closed);
   banner.replaceChildren(
@@ -2342,6 +2415,7 @@ function renderSide() {
   );
   const tagInput = h('input', {
     class: 'input input-sm',
+    'aria-label': 'Add a tag',
     placeholder: 'Add tag and press Enter',
     onkeydown: (e) => {
       if (e.key !== 'Enter') return;
@@ -2355,7 +2429,7 @@ function renderSide() {
   const tags = h(
     'div',
     { class: 'tags' },
-    c.tags.map((t) => h('span', { class: 'tag' }, t, reply ? h('button', { title: 'Remove tag', onclick: () => patchContact({ tags: c.tags.filter((x) => x !== t) }) }, '×') : null))
+    c.tags.map((t) => h('span', { class: 'tag' }, t, reply ? h('button', { title: `Remove tag ${t}`, onclick: () => patchContact({ tags: c.tags.filter((x) => x !== t) }) }, '×') : null))
   );
 
   let windowText;
@@ -2624,17 +2698,22 @@ function renderSettings() {
   const body = h('div', { class: 'settings-body', id: 'settings-body' });
   const nav = h(
     'nav',
-    { class: 'settings-nav' },
+    { class: 'settings-nav', 'aria-label': 'Settings' },
     tabs.map(([k, l]) =>
       h(
         'button',
         {
           class: state.settingsTab === k ? 'active' : '',
+          'aria-current': state.settingsTab === k ? 'page' : null,
           onclick: (e) => {
             state.settingsTab = k;
             history.replaceState(null, '', `#settings/${k}`);
-            nav.querySelectorAll('button').forEach((b) => b.classList.remove('active'));
+            nav.querySelectorAll('button').forEach((b) => {
+              b.classList.remove('active');
+              b.removeAttribute('aria-current');
+            });
             e.currentTarget.classList.add('active');
+            e.currentTarget.setAttribute('aria-current', 'page');
             renderSettingsTab();
           },
         },
@@ -2771,6 +2850,7 @@ async function tabDashboard() {
         'button',
         {
           class: dashDays === d ? 'active' : '',
+          'aria-pressed': String(dashDays === d),
           onclick: () => {
             dashDays = d;
             renderSettingsTab();
