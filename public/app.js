@@ -62,6 +62,8 @@ const state = {
 let socket = null;
 let composerMode = 'reply';
 let sidePending = false;
+/** File picked, pasted or dropped into the composer, waiting to be sent: { cid, file }. */
+let pendingFile = null;
 
 /** Unsent composer text per conversation, kept across chat switches and reloads. */
 const DRAFTS_KEY = 'hi_drafts';
@@ -1020,6 +1022,24 @@ function renderChat() {
     h('div', { class: 'typing', id: 'typing' }),
     buildComposer()
   );
+  if (can('inbox.reply')) {
+    // Drop a file anywhere on the conversation to attach it.
+    const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+    chat.ondragover = (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      chat.classList.add('drop-target');
+    };
+    chat.ondragleave = (e) => {
+      if (!chat.contains(e.relatedTarget)) chat.classList.remove('drop-target');
+    };
+    chat.ondrop = (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      chat.classList.remove('drop-target');
+      attachFile(e.dataTransfer.files[0]);
+    };
+  }
   renderChatHead();
   renderTimeline(true);
   const draft = getDraft(state.current);
@@ -1096,7 +1116,7 @@ async function loadBlob(mediaId) {
 function mediaEl(m) {
   if (!m.media_id) return null;
   if (m.type === 'image' || m.type === 'sticker') {
-    const img = h('img', { class: 'media-img', alt: m.body || 'Image from contact' });
+    const img = h('img', { class: 'media-img', alt: m.body || (m.direction === 'out' ? 'Image sent by the team' : 'Image from contact') });
     loadBlob(m.media_id)
       .then((u) => {
         img.src = u;
@@ -1105,7 +1125,7 @@ function mediaEl(m) {
       .catch(() => img.replaceWith(h('div', { class: 'media-missing' }, '🖼 Image unavailable')));
     return img;
   }
-  const label = m.type === 'audio' ? '🎤 Voice message — play' : m.type === 'video' ? '🎬 Video — play' : `📎 ${m.filename || 'Document'} — download`;
+  const label = m.type === 'audio' ? (m.direction === 'out' ? '🎤 Audio — play' : '🎤 Voice message — play') : m.type === 'video' ? '🎬 Video — play' : `📎 ${m.filename || 'Document'} — download`;
   const btn = h(
     'button',
     {
@@ -1198,6 +1218,90 @@ function renderTimeline(forceBottom = false) {
 }
 
 // ----- composer -----
+// ----- attachments -----
+const MB = 1024 * 1024;
+/** Mirrors the server's rules (src/messaging.js), so most mistakes are caught before uploading. */
+const ATTACH_RULES = [
+  { label: 'image', test: (t) => t === 'image/jpeg' || t === 'image/png', max: 5 * MB },
+  { label: 'video', test: (t) => t === 'video/mp4' || t === 'video/3gpp', max: 16 * MB },
+  { label: 'audio file', test: (t) => ['audio/aac', 'audio/mp4', 'audio/mpeg', 'audio/amr', 'audio/ogg'].includes(t), max: 16 * MB, noCaption: true },
+  {
+    label: 'document',
+    test: (t) => t === 'application/pdf' || t === 'text/plain' || /^application\/(msword|vnd\.ms-(excel|powerpoint)|vnd\.openxmlformats-officedocument\.)/.test(t),
+    max: 16 * MB,
+  },
+];
+const ATTACH_ACCEPT = 'image/jpeg,image/png,video/mp4,video/3gpp,audio/aac,audio/mp4,audio/mpeg,audio/amr,audio/ogg,.pdf,.txt,.doc,.docx,.xls,.xlsx,.ppt,.pptx';
+const attachRule = (file) => ATTACH_RULES.find((r) => r.test(file.type));
+const fmtSize = (n) => (n >= MB ? `${(n / MB).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+function attachFile(file) {
+  if (!file || !state.current || !can('inbox.reply')) return;
+  if (!state.detail?.contact.window_open) return toast('The reply window is closed. Files can only be sent after the contact writes again.', 'error');
+  const rule = attachRule(file);
+  if (!rule) return toast('WhatsApp does not accept this file type. Use a JPEG or PNG image, MP4 video, audio file, PDF or Office document.', 'error');
+  if (file.size > rule.max) return toast(`This ${rule.label} is ${fmtSize(file.size)}. WhatsApp allows up to ${rule.max / MB} MB.`, 'error');
+  if (!file.size) return toast('The file is empty.', 'error');
+  pendingFile = { cid: state.current, file };
+  composerMode = 'reply';
+  updateComposerState();
+  $('#composer-input')?.focus();
+}
+
+function clearAttachment() {
+  if (pendingFile?.url) URL.revokeObjectURL(pendingFile.url);
+  pendingFile = null;
+}
+
+function renderAttachment() {
+  const slot = $('#attach-chip');
+  if (!slot) return;
+  if (pendingFile && pendingFile.cid !== state.current) clearAttachment();
+  slot.classList.toggle('hidden', !pendingFile);
+  if (!pendingFile) return slot.replaceChildren();
+  const { file } = pendingFile;
+  const isImage = file.type.startsWith('image/');
+  if (isImage && !pendingFile.url) pendingFile.url = URL.createObjectURL(file);
+  slot.replaceChildren(
+    isImage ? h('img', { class: 'attach-thumb', src: pendingFile.url, alt: '' }) : h('span', { class: 'attach-icon' }, file.type.startsWith('video/') ? '🎬' : file.type.startsWith('audio/') ? '🎤' : '📎'),
+    h('div', { class: 'attach-info' }, h('strong', {}, file.name || 'Pasted image'), h('span', { class: 'muted small' }, fmtSize(file.size))),
+    h(
+      'button',
+      {
+        class: 'icon-btn',
+        title: 'Remove file',
+        'aria-label': 'Remove file',
+        onclick: () => {
+          clearAttachment();
+          updateComposerState();
+        },
+      },
+      '✕'
+    )
+  );
+}
+
+async function uploadAttachment(cid, file, caption) {
+  const res = await fetch(`/api/contacts/${cid}/media`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      Authorization: 'Bearer ' + state.token,
+      'X-File-Type': encodeURIComponent(file.type),
+      'X-File-Name': encodeURIComponent(file.name || ''),
+      'X-Caption': encodeURIComponent(caption),
+    },
+    body: file,
+  });
+  if (res.status === 401) {
+    logout();
+    throw new Error('Your session expired. Please sign in again.');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
 function buildComposer() {
   if (!can('inbox.reply')) {
     return h('div', { class: 'composer composer-readonly', id: 'composer' }, h('span', { class: 'muted small' }, `👁 Read-only: your role (${roleLabel(state.user.role)}) can view conversations but not reply.`));
@@ -1239,12 +1343,29 @@ function buildComposer() {
     setDraft(state.current, ta.value, composerMode);
     typing();
   });
+  ta.addEventListener('paste', (e) => {
+    const file = [...(e.clipboardData?.files || [])][0];
+    if (!file) return;
+    e.preventDefault();
+    attachFile(file);
+  });
+  const picker = h('input', {
+    type: 'file',
+    class: 'hidden',
+    accept: ATTACH_ACCEPT,
+    onchange: (e) => {
+      attachFile(e.target.files[0]);
+      e.target.value = '';
+    },
+  });
   return h(
     'div',
     { class: 'composer', id: 'composer' },
     h('div', { class: 'composer-tabs' }, tab('reply', 'Reply on WhatsApp'), tab('note', 'Internal note')),
     h('div', { class: 'window-banner hidden', id: 'window-banner' }),
+    h('div', { class: 'attach-chip hidden', id: 'attach-chip' }),
     ta,
+    picker,
     h(
       'div',
       { class: 'composer-actions' },
@@ -1252,6 +1373,7 @@ function buildComposer() {
         'div',
         { class: 'composer-tools' },
         h('button', { class: 'btn btn-ghost btn-sm', id: 'btn-quick', title: 'Quick replies (type / in an empty reply)', onclick: (e) => openQuickReplies(e.currentTarget) }, '⚡ Quick replies'),
+        h('button', { class: 'btn btn-ghost btn-sm', id: 'btn-attach', title: 'Send an image, video, audio file or document. You can also paste or drop a file.', onclick: () => picker.click() }, '📎 Attach'),
         h('button', { class: 'btn btn-ghost btn-sm', onclick: () => openTemplateSend() }, '📄 Template'),
         h('button', { class: 'btn btn-ghost btn-sm', onclick: () => openFollowupModal() }, '⏰ Follow-up')
       ),
@@ -1273,11 +1395,21 @@ function updateComposerState() {
     h('span', {}, c.last_inbound_at ? 'The 24-hour reply window is closed. WhatsApp only allows an approved template until the contact replies.' : 'This contact has not messaged yet. Start with an approved template.'),
     h('button', { class: 'btn btn-sm', onclick: () => openTemplateSend() }, 'Send template')
   );
+  // A file only goes out as a WhatsApp reply; switching to a note keeps it waiting.
+  if (pendingFile && (pendingFile.cid !== c.id || !c.window_open)) clearAttachment();
+  renderAttachment();
+  const attaching = !!pendingFile && composerMode === 'reply';
+  $('#attach-chip').classList.toggle('hidden', !attaching);
+  $('#btn-attach').disabled = closed || composerMode === 'note';
   const ta = $('#composer-input');
   ta.disabled = closed;
   ta.placeholder =
     composerMode === 'note'
       ? 'Write a note only your team can see… (Enter to save)'
+      : attaching
+        ? attachRule(pendingFile.file)?.noCaption
+          ? 'Audio is sent without a caption. Press Enter to send.'
+          : 'Add a caption (optional). Press Enter to send.'
       : closed
         ? 'Free-form replies are blocked until the contact writes again'
         : 'Type a reply… (Enter to send, Shift+Enter for a new line, / for quick replies)';
@@ -1289,20 +1421,31 @@ async function submitComposer() {
   const ta = $('#composer-input');
   const text = ta.value.trim();
   const cid = state.current;
-  if (!text || !cid) return;
+  const attached = composerMode === 'reply' && pendingFile?.cid === cid ? pendingFile.file : null;
+  if ((!text && !attached) || !cid) return;
   if (composerMode === 'reply' && !state.detail.contact.window_open) return;
   const btn = $('#btn-send');
+  if (btn.disabled) return;
   btn.disabled = true;
   try {
-    if (composerMode === 'note') {
+    if (attached) {
+      btn.textContent = 'Sending…';
+      const m = await uploadAttachment(cid, attached, attachRule(attached)?.noCaption ? '' : text);
+      clearAttachment();
+      if (state.current === cid) upsertDetail('messages', m);
+      if (m.status === 'failed') toast(`Not delivered: ${m.error}`, 'error');
+    } else if (composerMode === 'note') {
       upsertDetail('notes', await api('POST', `/contacts/${cid}/notes`, { body: text }));
     } else {
       const m = await api('POST', `/contacts/${cid}/messages`, { kind: 'text', text });
       upsertDetail('messages', m);
       if (m.status === 'failed') toast(`Not delivered: ${m.error}`, 'error');
     }
-    ta.value = '';
-    setDraft(cid, '', composerMode);
+    // Text typed next to an audio file was not sent (no captions on audio), so it stays in the box.
+    if (!(attached && attachRule(attached)?.noCaption)) {
+      ta.value = '';
+      setDraft(cid, '', composerMode);
+    }
   } catch (e) {
     toast(e.message, 'error');
   } finally {

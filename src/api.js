@@ -30,7 +30,7 @@ import {
   listWorkspacesForPlatform,
 } from './billing.js';
 import { now, httpError, str, toId, templateParamCount, normalizePhone } from './util.js';
-import { getContact, serializeContact, pushContact, logEvent, sendMessage, noteRow, followupRow, contactName } from './messaging.js';
+import { getContact, serializeContact, pushContact, logEvent, sendMessage, noteRow, followupRow, contactName, MAX_UPLOAD_BYTES } from './messaging.js';
 import { scheduleNoReplyFollowups, validateBusinessHours } from './automation.js';
 import { processMessage } from './webhook.js';
 import { seedWorkspace } from './seed.js';
@@ -591,6 +591,32 @@ r.post(
   })
 );
 
+// Send a file. The body is the raw file; its name, type and caption travel in URL-encoded headers.
+const header = (req, name) => {
+  try {
+    return decodeURIComponent(String(req.get(name) || ''));
+  } catch {
+    return '';
+  }
+};
+r.post(
+  '/contacts/:id/media',
+  requirePerm('inbox.reply'),
+  express.raw({ type: () => true, limit: MAX_UPLOAD_BYTES }),
+  ah(async (req, res) => {
+    const id = toId(req.params.id);
+    await requireContact(req, id);
+    if (!Buffer.isBuffer(req.body)) throw httpError(400, 'No file received');
+    const mime = header(req, 'X-File-Type').toLowerCase().split(';')[0].trim();
+    // Keep only the base name, without control characters.
+    const filename = (str(header(req, 'X-File-Name'), 'File name', { max: 240 }) || '').replace(/[\u0000-\u001f]/g, '').split(/[\\/]/).pop() || null;
+    const caption = str(header(req, 'X-Caption'), 'Caption', { max: 1024 }) || '';
+    const msg = await sendMessage(req.ws, { contactId: id, kind: 'media', text: caption, media: { buffer: req.body, mime, filename }, userId: req.user.id });
+    if (msg.status !== 'failed') await afterAgentSend(req.ws, id, req.user);
+    res.json(msg);
+  })
+);
+
 r.post(
   '/contacts/:id/notes',
   requirePerm('inbox.reply'),
@@ -714,7 +740,15 @@ r.get(
     const owner = await get('SELECT contact_id FROM messages WHERE workspace_id = ? AND media_id = ?', req.ws, mediaId);
     if (!owner) throw httpError(404, 'File not found');
     await requireContact(req, owner.contact_id);
-    const { mime, buffer } = await wa.downloadMedia(await wa.getAccount(req.ws), mediaId);
+    let file;
+    if (mediaId.startsWith('local:')) {
+      const row = await get('SELECT mime, data FROM media_files WHERE workspace_id = ? AND id = ?', req.ws, toId(mediaId.slice(6)));
+      if (!row) throw httpError(404, 'File not found');
+      file = { mime: row.mime, buffer: row.data };
+    } else {
+      file = await wa.downloadMedia(await wa.getAccount(req.ws), mediaId);
+    }
+    const { mime, buffer } = file;
     res.set('Content-Type', SAFE_MIME.test(mime) ? mime : 'application/octet-stream');
     res.set('Cache-Control', 'private, max-age=3600');
     res.send(buffer);

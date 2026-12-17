@@ -40,7 +40,7 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
 - **No double replies.** Live "also viewing" and "typing…" indicators show who is working on a chat.
 - **Views:** Open, Mine, Unassigned, Closed and All, each with counts and unread badges.
 - **Search** across names, phone numbers, message text and internal notes, plus filters by pipeline stage and tag.
-- **Media** from contacts is shown in the chat: images, documents, voice notes and video.
+- **Media both ways.** Images, documents, voice notes and video from contacts are shown in the chat. The team can send images, videos, audio files and documents with the **Attach** button, by pasting, or by dropping a file on the conversation.
 
 ### Assignment
 - **Auto-assignment** of new conversations: round-robin, or to the agent with the fewest open chats. You can also turn it off.
@@ -343,6 +343,7 @@ Every incoming webhook is checked against that workspace's app secret (`X-Hub-Si
 **WhatsApp rules the app follows**
 - **24-hour window:** free-form replies are only allowed within 24 hours of the contact's last message. After that, only approved templates can be sent, and the composer switches to templates automatically.
 - **Starting a conversation:** the business must open it with an approved template.
+- **Files:** only inside the 24-hour window, and only the types and sizes WhatsApp accepts: JPEG or PNG images up to 5 MB, MP4 or 3GPP video and audio up to 16 MB, and PDF, Word, Excel, PowerPoint or text documents (capped at 16 MB here). Audio has no caption.
 
 ---
 
@@ -440,6 +441,7 @@ stripe listen --forward-to localhost:3000/stripe/webhook
 | `wa_accounts` | One connected WhatsApp number per workspace, with the access token and app secret **encrypted**. |
 | `contacts` | Conversations: WhatsApp ID, name, stage, tags, assignee, status, unread count, last message times. |
 | `messages` | Every message in and out: type, body, media, WhatsApp message ID, delivery status, sender (contact, user or automation). |
+| `media_files` | A copy of every file the team sends, so it stays viewable after Meta's 30-day media retention and in demo mode. |
 | `notes` | Internal notes per conversation. |
 | `events` | Activity log: assignments, stage and tag changes, automations, follow-ups. |
 | `templates` | WhatsApp message templates (synced from Meta or added by hand). |
@@ -487,11 +489,12 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 | DELETE | `/contacts/:id` | `contacts.delete` | Delete a conversation |
 | POST | `/contacts/:id/read` | `inbox.reply` | Mark as read (also sends a WhatsApp read receipt) |
 | POST | `/contacts/:id/messages` | `inbox.reply` | Send text or a template |
+| POST | `/contacts/:id/media` | `inbox.reply` | Send a file. The body is the raw file; `X-File-Type`, `X-File-Name` and `X-Caption` headers (URL-encoded) carry its type, name and caption |
 | POST | `/contacts/:id/notes` | `inbox.reply` | Add an internal note |
 | POST | `/contacts/:id/followups` | `inbox.reply` | Schedule a follow-up |
 | DELETE | `/followups/:id` | `inbox.reply` | Cancel a follow-up |
 | GET | `/contacts/:id/export` | `export` | Text transcript |
-| GET | `/media/:mediaId` | signed in | Media proxy (fetched from Meta with the workspace token) |
+| GET | `/media/:mediaId` | signed in | Media proxy (received files are fetched from Meta with the workspace token; sent files come from `media_files`) |
 | POST | `/dev/simulate` | `inbox.reply` | Demo mode: simulate an incoming message |
 
 **Settings and automation**
@@ -562,6 +565,7 @@ All endpoints are under `/api` and use JSON. Except for the public ones, they ne
 - **Several app instances** can share one database: migrations take a lock, and the follow-up queue uses `FOR UPDATE SKIP LOCKED`.
 - **Live updates across instances** need the Socket.IO Redis adapter. Sign-in rate limits are kept in memory, so move them to Redis too.
 - **High volume:** webhooks answer Meta immediately and process afterwards. At high volume, move processing to a job queue.
+- **Sent files** are stored in Postgres (`media_files`). That is fine for a small team; at volume, move them to object storage such as S3.
 
 ---
 

@@ -279,6 +279,22 @@ const MIGRATIONS = [
   ALTER TABLE users ADD CONSTRAINT users_role_check
     CHECK (role IN ('owner', 'admin', 'manager', 'agent', 'limited_agent', 'viewer'));
   `,
+
+  // 4: files the team sends. We keep our own copy, because Meta only keeps uploaded media for 30 days
+  // and demo workspaces have no Meta account at all. messages.media_id is then "local:<id>".
+  `
+  CREATE TABLE media_files (
+    id BIGSERIAL PRIMARY KEY,
+    workspace_id BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    contact_id BIGINT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+    mime TEXT NOT NULL,
+    filename TEXT,
+    size INT NOT NULL,
+    data BYTEA NOT NULL,
+    created_at BIGINT NOT NULL
+  );
+  CREATE INDEX media_files_ws ON media_files (workspace_id);
+  `,
 ];
 
 export async function migrate() {

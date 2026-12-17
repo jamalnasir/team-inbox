@@ -139,6 +139,41 @@ export const sendTemplate = (acct, to, name, language, params = []) =>
     },
   });
 
+/** Upload a file to Meta and return its media id, for use in sendMedia. */
+export async function uploadMedia(acct, { buffer, mime, filename }) {
+  const form = new FormData();
+  form.append('messaging_product', 'whatsapp');
+  form.append('type', mime);
+  form.append('file', new Blob([buffer], { type: mime }), filename || 'file');
+  let res;
+  try {
+    res = await fetch(`${base()}/${acct.phoneNumberId}/media`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.token}` },
+      body: form,
+      signal: AbortSignal.timeout(60_000),
+    });
+  } catch (e) {
+    throw apiError(`Could not reach WhatsApp: ${e.message}`);
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.id) {
+    const err = data.error || {};
+    throw apiError([err.message, err.error_data?.details].filter(Boolean).join(' — ') || `WhatsApp upload error ${res.status}`, 502, err.code);
+  }
+  return data.id;
+}
+
+/** Send an image, video, audio file or document. In demo mode (no account) nothing is uploaded. */
+export async function sendMedia(acct, to, type, { buffer, mime, filename, caption }) {
+  if (!acct) return send(acct, {});
+  const id = await uploadMedia(acct, { buffer, mime, filename });
+  const media = { id };
+  if (caption && type !== 'audio') media.caption = caption;
+  if (type === 'document' && filename) media.filename = filename;
+  return send(acct, { to, type, [type]: media });
+}
+
 export async function markRead(acct, waMessageId) {
   if (!acct || !waMessageId) return;
   await graph(acct, 'POST', `${acct.phoneNumberId}/messages`, { messaging_product: 'whatsapp', status: 'read', message_id: waMessageId });

@@ -81,13 +81,56 @@ export async function fillPlaceholders(ws, text, contact, extra = {}) {
  * Send a text or template message and record it. WhatsApp failures are stored on the
  * message (status "failed") instead of thrown, so the team sees what did not go out.
  */
-export async function sendMessage(ws, { contactId, kind = 'text', text, template, params = [], userId = null, senderType = 'user' }) {
+/** What WhatsApp accepts as outgoing media, and its size limits. Documents are capped at our upload limit. */
+export const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
+const MB = 1024 * 1024;
+const MEDIA_RULES = [
+  { type: 'image', mimes: ['image/jpeg', 'image/png'], max: 5 * MB },
+  { type: 'video', mimes: ['video/mp4', 'video/3gpp'], max: 16 * MB },
+  { type: 'audio', mimes: ['audio/aac', 'audio/mp4', 'audio/mpeg', 'audio/amr', 'audio/ogg'], max: 16 * MB },
+  {
+    type: 'document',
+    mimes: [
+      'application/pdf',
+      'text/plain',
+      'application/msword',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'application/vnd.ms-excel',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'application/vnd.ms-powerpoint',
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    ],
+    max: MAX_UPLOAD_BYTES,
+  },
+];
+
+/** Check a file against WhatsApp's rules. Returns the message type (image, video, audio or document). */
+export function mediaTypeFor(mime, size) {
+  const rule = MEDIA_RULES.find((r) => r.mimes.includes(mime));
+  if (!rule) {
+    throw httpError(400, 'WhatsApp does not accept this file type. Send a JPEG or PNG image, MP4 video, audio file, PDF, or Word, Excel, PowerPoint or text document.');
+  }
+  if (!size) throw httpError(400, 'The file is empty');
+  if (size > rule.max) throw httpError(413, `This ${rule.type} is too large. WhatsApp allows up to ${rule.max / MB} MB.`);
+  return rule.type;
+}
+
+/**
+ * Send a text, template or media message and record it. For kind "media", pass
+ * media: { buffer, mime, filename } and an optional caption in `text`.
+ */
+export async function sendMessage(ws, { contactId, kind = 'text', text, template, params = [], media, userId = null, senderType = 'user' }) {
   const access = await workspaceAccess(ws);
   if (!access.ok) throw httpError(402, 'Sending is paused: this workspace has no active plan.');
   const c = await getContact(ws, contactId);
   if (!c) throw httpError(404, 'Conversation not found');
-  if (kind === 'text') {
-    if (!text?.trim()) throw httpError(400, 'Message is empty');
+  let type = kind;
+  if (kind === 'media') {
+    type = mediaTypeFor(media?.mime, media?.buffer?.length);
+    if (type === 'audio') text = ''; // WhatsApp has no captions on audio
+  }
+  if (kind === 'text' || kind === 'media') {
+    if (kind === 'text' && !text?.trim()) throw httpError(400, 'Message is empty');
     if (!c.window_open) {
       throw httpError(409, 'The 24-hour reply window is closed. Send an approved template to restart the conversation.');
     }
@@ -95,15 +138,32 @@ export async function sendMessage(ws, { contactId, kind = 'text', text, template
     throw httpError(400, 'Template is required');
   }
 
-  const body = kind === 'template' ? renderTemplate(template.body, params) : text;
+  const body = kind === 'template' ? renderTemplate(template.body, params) : text || '';
   const ts = now();
+  let mediaId = null;
+  if (kind === 'media') {
+    const file = await get(
+      'INSERT INTO media_files (workspace_id, contact_id, mime, filename, size, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id',
+      ws,
+      contactId,
+      media.mime,
+      media.filename || null,
+      media.buffer.length,
+      media.buffer,
+      ts
+    );
+    mediaId = `local:${file.id}`;
+  }
   const { id } = await get(
-    `INSERT INTO messages (workspace_id, contact_id, direction, type, body, status, sender_type, user_id, template_name, created_at)
-     VALUES (?, ?, 'out', ?, ?, 'queued', ?, ?, ?, ?) RETURNING id`,
+    `INSERT INTO messages (workspace_id, contact_id, direction, type, body, media_id, media_mime, filename, status, sender_type, user_id, template_name, created_at)
+     VALUES (?, ?, 'out', ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?) RETURNING id`,
     ws,
     contactId,
-    kind,
+    type,
     body,
+    mediaId,
+    kind === 'media' ? media.mime : null,
+    kind === 'media' ? media.filename || null : null,
     senderType,
     userId,
     kind === 'template' ? template.name : null,
@@ -112,7 +172,7 @@ export async function sendMessage(ws, { contactId, kind = 'text', text, template
   await run(
     'UPDATE contacts SET last_message_at = ?, last_message_preview = ?, last_outbound_at = ? WHERE workspace_id = ? AND id = ?',
     ts,
-    preview(body, kind),
+    preview(body || (type === 'document' && media?.filename ? `📎 ${media.filename}` : ''), type),
     ts,
     ws,
     contactId
@@ -125,7 +185,9 @@ export async function sendMessage(ws, { contactId, kind = 'text', text, template
     const waId =
       kind === 'template'
         ? await wa.sendTemplate(acct, c.wa_id, template.name, template.language, params)
-        : await wa.sendText(acct, c.wa_id, text);
+        : kind === 'media'
+          ? await wa.sendMedia(acct, c.wa_id, type, { ...media, caption: body })
+          : await wa.sendText(acct, c.wa_id, text);
     // A status webhook may already have arrived; only move forward from "queued".
     await run(
       "UPDATE messages SET wa_message_id = ?, status = CASE WHEN status = 'queued' THEN 'sent' ELSE status END WHERE id = ?",

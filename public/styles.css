@@ -260,6 +260,12 @@ audio, video { max-width: 100%; display: block; margin-bottom: 4px; }
 .composer-input:disabled { background: #f5f6f8; }
 .composer-actions { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; gap: 10px; }
 .composer-tools { display: flex; gap: 2px; flex-wrap: wrap; }
+.attach-chip { display: flex; align-items: center; gap: 10px; border: 1px solid var(--line-strong); border-radius: 8px; padding: 6px 8px; margin-bottom: 6px; background: var(--bg); }
+.attach-thumb { width: 44px; height: 44px; object-fit: cover; border-radius: 6px; }
+.attach-icon { width: 44px; height: 44px; display: grid; place-items: center; font-size: 20px; background: var(--panel); border-radius: 6px; }
+.attach-info { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.attach-info strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-pane.drop-target { outline: 2px dashed var(--primary); outline-offset: -6px; }
 
 /* ---------- side panel ---------- */
 .side-card { padding: 16px; border-bottom: 1px solid var(--line); }
