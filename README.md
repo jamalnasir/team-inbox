@@ -30,6 +30,7 @@ Team Inbox is a multi-tenant SaaS built on Meta's official **WhatsApp Business C
 - [Scaling](#scaling)
 - [Before selling it](#before-selling-it)
 - [Project layout](#project-layout)
+- [License](#license)
 
 ---
 
@@ -720,3 +721,9 @@ Dockerfile
 docker-compose.yml
 .env.example
 ```
+
+---
+
+## License
+
+Team Inbox is released under the [MIT License](LICENSE).

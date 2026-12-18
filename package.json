@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "Shared WhatsApp inbox for any team (WhatsApp Business Cloud API)",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.13"

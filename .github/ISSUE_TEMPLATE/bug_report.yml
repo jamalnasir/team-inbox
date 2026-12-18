@@ -1,0 +1,86 @@
+name: Bug report
+description: Something is broken or behaves differently from what the README describes.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. **Do not report security problems here** — see the security policy.
+        Remove phone numbers, message text, tokens and other personal data from anything you paste.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the problem and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Sign in as ...
+        2. Open ...
+        3. Click ...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Inbox and conversations
+        - Automation (rules, follow-ups, response-time targets)
+        - Broadcasts
+        - Contacts (fields, import, export)
+        - Dashboard
+        - Team, roles and invites
+        - WhatsApp connection
+        - Billing
+        - API keys and webhooks
+        - Accessibility
+        - Setup and deployment
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: WhatsApp mode
+      options:
+        - Demo mode (no WhatsApp number connected)
+        - Real WhatsApp number connected
+    validations:
+      required: true
+  - type: input
+    id: role
+    attributes:
+      label: Your role in the workspace
+      placeholder: Owner, admin, manager, agent ...
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The commit you are running (`git rev-parse --short HEAD`).
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How do you run it?
+      options:
+        - Docker Compose
+        - Node locally, Postgres in Docker
+        - Other
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and operating system
+      description: Add any assistive technology you use if this is an accessibility problem.
+      placeholder: Chrome 131 on Windows 11
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Server output or browser console errors. Remove secrets and personal data first.
+      render: text
